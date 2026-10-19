@@ -290,11 +290,12 @@ def _convert_hostpath_pvs_to_nfs(yaml_path: str, namespace: str = ""):
 
 
 ## Function to execute shell commands
-def cmd(command, exit_on_error=True):
+def cmd(command, exit_on_error=True, echo=True):
     command = _prepare_command(command)
     if command is None:
         return 0
-    print(command)
+    if echo:
+        print(command)
     ret = os.system(command)
     if exit_on_error and ret != 0: exit(1)
     return ret
@@ -1006,52 +1007,43 @@ def install_keycloak(auth_client_secrets: Auth_client_secrets):
 
         for attempt in range(max_retries):
             # Remove old file if exists
-            cmd(f"rm -f {jar_path}", exit_on_error=False)
+            cmd(f"rm -f {jar_path}", exit_on_error=False, echo=False)
 
             # Try wget first (with increased timeout and retries)
-            print(f"  Attempt {attempt + 1}/{max_retries}: Downloading {os.path.basename(jar_path)}...")
             download_result = cmd(
-                f"wget --timeout=60 --tries=3 --retry-connrefused --waitretry=5 "
+                f"wget --quiet --timeout=60 --tries=3 --retry-connrefused --waitretry=5 "
                 f"--user-agent='Mozilla/5.0' -O {jar_path} '{jar_url}'",
-                exit_on_error=False
+                exit_on_error=False,
+                echo=False
             )
 
             # If wget fails, try curl as fallback
             if download_result != 0:
-                print(f"    wget failed, trying curl...")
                 download_result = cmd(
-                    f"curl -L --max-time 60 --retry 3 --retry-delay 5 "
+                    f"curl -L --silent --show-error --max-time 60 --retry 3 --retry-delay 5 "
                     f"-A 'Mozilla/5.0' -o {jar_path} '{jar_url}'",
-                    exit_on_error=False
+                    exit_on_error=False,
+                    echo=False
                 )
 
             if download_result == 0 and os.path.exists(jar_path):
                 # Verify file size (JARs should be > 5KB)
                 file_size = os.path.getsize(jar_path)
                 if file_size < 5000:
-                    print(f"    Downloaded file too small ({file_size} bytes), likely error page")
                     continue
 
                 # Verify it's a valid ZIP/JAR file
-                verify_result = cmd(f"unzip -t {jar_path} >/dev/null 2>&1", exit_on_error=False)
+                verify_result = cmd(f"unzip -t {jar_path} >/dev/null 2>&1", exit_on_error=False, echo=False)
                 if verify_result == 0:
-                    print(f"  Downloaded and verified: {os.path.basename(jar_path)} ({file_size} bytes)")
                     success = True
                     break
-                else:
-                    print(f"    File corrupted (invalid ZIP/JAR)")
-            else:
-                print(f"    Download failed")
 
             # Wait before retry (exponential backoff)
             if attempt < max_retries - 1:
-                wait_time = 2 ** attempt
-                print(f"    Waiting {wait_time}s before retry...")
-                time.sleep(wait_time)
+                time.sleep(2 ** attempt)
 
         if not success:
             print(f"\n  WARNING: Could not download {os.path.basename(jar_path)} after {max_retries} attempts")
-            print(f"   URL: {jar_url}")
             print(f"   Keycloak may not work properly without this extension")
             print(f"   You can manually download it later and copy to /var/hostpath-provisioner/keycloak/standalone-deployments/\n")
 
@@ -2635,13 +2627,16 @@ def install_dsws_operator(CONFIG, auth_client_secrets: Auth_client_secrets, guac
         data['operatorConfiguration']['guacamole']['password'] = guacamole_user_creator_password
         print(f" Set Guacamole eucaim-user-creator password in operator configuration")
 
-        # Disable node selection (minikube has a single node, no scheduling constraints needed)
+        # Disable node selection only in Minikube mode; real clusters may need node scheduling.
         if 'k8s' not in data['operatorConfiguration']:
             data['operatorConfiguration']['k8s'] = {}
 
         k8s_cfg = data['operatorConfiguration']['k8s']
-        k8s_cfg['node_selection'] = False
-        print(f" Disabled node_selection in k8s configuration")
+        if USE_MINIKUBE:
+            k8s_cfg['node_selection'] = False
+            print(" Disabled node_selection in k8s configuration (Minikube)")
+        else:
+            print(" Leaving node_selection unchanged for cluster deployment")
 
         # Only change the volume paths requested for real K8s deployments.
         if 'volumes' not in k8s_cfg:
@@ -3242,74 +3237,59 @@ def install_cert_manager(CONFIG):
     '''Install cert-manager for automatic TLS certificate management'''
     print("Installing cert-manager...")
 
+    def _install_and_wait() -> bool:
+        install_cmd = f"{KUBECTL} apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml"
+        if cmd(install_cmd, exit_on_error=False) != 0:
+            return False
+
+        print("Waiting for cert-manager pods to be created...")
+        time.sleep(10)
+
+        wait_checks = [
+            f"{KUBECTL} wait --for=condition=ready pod -l app.kubernetes.io/name=cert-manager -n cert-manager --timeout=100s",
+            f"{KUBECTL} wait --for=condition=ready pod -l app.kubernetes.io/name=cainjector -n cert-manager --timeout=100s",
+            f"{KUBECTL} wait --for=condition=ready pod -l app.kubernetes.io/name=webhook -n cert-manager --timeout=100s",
+        ]
+        return all(cmd(check, exit_on_error=False) == 0 for check in wait_checks)
+
     cert_manager_success = False
 
-    images_loaded = False
     if USE_MINIKUBE:
-        # Method 1: Pre-load images using Docker and then install
         print("Pre-loading cert-manager images into minikube...")
-
-        # List of cert-manager images for v1.18.2
         images = [
             "quay.io/jetstack/cert-manager-controller:v1.18.2",
             "quay.io/jetstack/cert-manager-cainjector:v1.18.2",
-            "quay.io/jetstack/cert-manager-webhook:v1.18.2"
+            "quay.io/jetstack/cert-manager-webhook:v1.18.2",
         ]
 
-        # Pull images with Docker and load into minikube
         images_loaded = True
         for image in images:
-            pull_result = cmd(f"docker pull {image}", exit_on_error=False)
-            if pull_result == 0:
-                load_result = cmd(f"minikube image load {image}", exit_on_error=False)
-                if load_result != 0:
-                    print(f"  Failed to load {image} into minikube")
-                    images_loaded = False
-                    break
-            else:
+            if cmd(f"docker pull {image}", exit_on_error=False) != 0:
                 print(f"  Failed to pull {image} with Docker")
                 images_loaded = False
                 break
+            if cmd(f"minikube image load {image}", exit_on_error=False) != 0:
+                print(f"  Failed to load {image} into minikube")
+                images_loaded = False
+                break
 
-    if images_loaded or not USE_MINIKUBE:
-        print("Images loaded, installing cert-manager v1.18.2...")
-        # Now install cert-manager - images should be available locally in minikube
-        yaml_install = cmd("minikube kubectl -- apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml", exit_on_error=False)
+        if images_loaded:
+            print("Images loaded, installing cert-manager v1.18.2...")
+            cert_manager_success = _install_and_wait()
+    else:
+        print("Installing cert-manager v1.18.2...")
+        cert_manager_success = _install_and_wait()
 
-        if yaml_install == 0:
-            print("Waiting for cert-manager pods to be created...")
-            time.sleep(10)
-            # Wait for pods to be ready with 100s timeout
-            ret1 = cmd("minikube kubectl -- wait --for=condition=ready pod -l app.kubernetes.io/name=cert-manager -n cert-manager --timeout=100s", exit_on_error=False)
-            ret2 = cmd("minikube kubectl -- wait --for=condition=ready pod -l app.kubernetes.io/name=cainjector -n cert-manager --timeout=100s", exit_on_error=False)
-            ret3 = cmd("minikube kubectl -- wait --for=condition=ready pod -l app.kubernetes.io/name=webhook -n cert-manager --timeout=100s", exit_on_error=False)
-
-            if ret1 == 0 and ret2 == 0 and ret3 == 0:
-                cert_manager_success = True
-
-    # Method 2 (fallback): Try direct installation in case pre-loading wasn't needed
     if not cert_manager_success:
         print("Trying direct installation as fallback...")
-        yaml_install = cmd("minikube kubectl -- apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml", exit_on_error=False)
+        cert_manager_success = _install_and_wait()
 
-        if yaml_install == 0:
-            print("Waiting for cert-manager pods to be created...")
-            time.sleep(10)
-            ret1 = cmd("minikube kubectl -- wait --for=condition=ready pod -l app.kubernetes.io/name=cert-manager -n cert-manager --timeout=100s", exit_on_error=False)
-            ret2 = cmd("minikube kubectl -- wait --for=condition=ready pod -l app.kubernetes.io/name=cainjector -n cert-manager --timeout=100s", exit_on_error=False)
-            ret3 = cmd("minikube kubectl -- wait --for=condition=ready pod -l app.kubernetes.io/name=webhook -n cert-manager --timeout=100s", exit_on_error=False)
-
-            if ret1 == 0 and ret2 == 0 and ret3 == 0:
-                cert_manager_success = True
-
-    # Final verification
     if cert_manager_success:
-        cmd("minikube kubectl -- get pods -n cert-manager", exit_on_error=False)
+        cmd(f"{KUBECTL} get pods -n cert-manager", exit_on_error=False)
         create_letsencrypt_issuer(CONFIG)
         print(" cert-manager installation completed successfully")
         return True
 
-    # If all methods failed
     print("\n" + "="*80)
     print("ERROR: Unable to install functional cert-manager")
     print("Even with pre-loaded images, installation failed.")
@@ -3351,7 +3331,7 @@ def create_letsencrypt_issuer(CONFIG):
         f.write(processed_content)
 
     # Apply ClusterIssuer
-    cmd(f"minikube kubectl -- apply -f {output_file}")
+    cmd(f"{KUBECTL} apply -f {output_file}")
     print(" Let's Encrypt ClusterIssuer created successfully")
 
 
@@ -5305,7 +5285,8 @@ def uninstall_mini_node(config=None, purge_data=False):
     print("\n Uninstall finished. Core namespaces/services were not touched.")
 
 
-FLAVORS = ["micro", "mini", "standard"]
+
+FLAVORS = ["local", "federated", "t2-install", "t3-install"]
 
 def install(flavor):
     global CONFIG
@@ -5426,52 +5407,52 @@ def install(flavor):
     # Clinical Data SQL DB is installed in all flavors
     install_clinical_data_sql_db()
 
-    # Dataset service is installed in micro, mini and standard flavors
-    if flavor in ["micro", "mini", "standard"]:
+    # Dataset service is installed in all active profiles.
+    if flavor in ["local", "federated", "t2-install", "t3-install"]:
         install_dataset_service(auth_client_secrets.CLIENT_DATASET_SERVICE_SECRET)
         install_dataset_explorer(CONFIG)
 
     # Package workstation charts and publish to dataset-service (requires dataset-service to be installed)
-    if flavor in ["micro", "mini", "standard"]:
+    if flavor in ["local", "federated", "t2-install", "t3-install"]:
         package_workstation_charts(CONFIG)
 
-    # Guacamole is installed in micro, mini and standard flavors
-    if flavor in ["micro", "mini", "standard"]:
+    # Guacamole is installed only in local and federated profiles.
+    if flavor in ["local", "federated"]:
         install_guacamole(CONFIG, guacamole_user_creator_password, auth_client_secrets)
 
-    # Orthanc PACS server is installed in micro, mini and standard flavors
-    if flavor in ["micro", "mini", "standard"]:
+    # Orthanc PACS server is installed only in local and federated profiles.
+    if flavor in ["local", "federated"]:
         install_orthanc(CONFIG, auth_client_secrets)
 
     # Configure user management job template (requires guacamole to be installed)
-    if flavor in ["micro", "mini", "standard"]:
+    if flavor in ["local", "federated"]:
         configure_user_management_job_template(CONFIG, auth_client_secrets, guacamole_user_creator_password)
 
-    # Kubeapps is installed in micro, mini and standard flavors
-    if flavor in ["micro", "mini", "standard"]:
+    # Kubeapps is installed in local and federated profiles.
+    if flavor in ["local", "federated"]:
         install_kubeapps(CONFIG, auth_client_secrets.CLIENT_KUBERNETES_SECRET)
 
-    # Focus + Beam-proxy (optional, requires 'focus' section in config)
-    if flavor in ["mini", "standard"]:
+    # Federated search is enabled in federated profiles only.
+    if flavor in ["federated"]:
         install_fed_search(CONFIG)
 
-    # DSWS Operator is installed in micro, mini and standard flavors (requires dataset-service and guacamole)
-    if flavor in ["micro", "mini", "standard"]:
+    # DSWS Operator is enabled in T3 and federated/local profiles.
+    if flavor in ["local", "federated", "t3-install"]:
         install_dsws_operator(CONFIG, auth_client_secrets, guacamole_user_creator_password)
 
     # Apply RBAC roles and bindings for OIDC groups
     apply_roles_and_bindings()
 
     # QPI service (only in standard)
-    if flavor == "standard":
+    if flavor in ["t2-install", "t3-install"]:
         install_qpi(CONFIG)
 
-    # Job manager service (micro, mini and standard)
-    if flavor in ["micro", "mini", "standard"]:
+    # Job manager service for local, federated and T3 profiles.
+    if flavor in ["local", "federated", "t3-install"]:
         install_jobman_service(CONFIG, auth_client_secrets)
 
-    # FEM Client (mini and standard)
-    if flavor in ["mini", "standard"]:
+    # FEM Client is active in federated profiles only.
+    if flavor in ["federated"]:
         install_fem_client(CONFIG, auth_client_secrets)
 
     # Post-installation tasks
@@ -5479,7 +5460,7 @@ def install(flavor):
     print(" Post-installation: Attempting to update dataset-service kid from running Keycloak...")
     print(f"{'='*80}\n")
 
-    if flavor in ["micro", "mini", "standard"]:
+    if flavor in ["local", "federated", "t2-install", "t3-install"]:
         # Wait for Keycloak to be ready
         print("Waiting 30 seconds for Keycloak to be fully operational...")
         cmd("sleep 30")
@@ -5505,15 +5486,15 @@ def install(flavor):
     print(f" Access your services at: https://{CONFIG.public_domain}")
     print(f" Keycloak: https://{CONFIG.public_domain}/auth")
 
-    if flavor in ["mini", "standard"]:
+    if flavor in ["federated", "t2-install", "t3-install"]:
         print(f" Dataset Service: https://{CONFIG.public_domain}/dataset-service")
 
-    if flavor in ["micro", "standard"]:
+    if flavor in ["local", "federated"]:
         print(f" Guacamole: https://{CONFIG.public_domain}/guacamole")
         print(f" Kubeapps: https://{CONFIG.public_domain}/apps/")
 
     # Final federated-search reminder: the user must send the CSR to the central server.
-    if hasattr(CONFIG, 'focus') and flavor in ["mini", "standard"]:
+    if hasattr(CONFIG, 'focus') and flavor in ["federated", "t2-install", "t3-install"]:
         try:
             _csr = os.path.join(
                 os.path.dirname(getattr(CONFIG.focus, 'proxy_private_key_pem', '') or os.path.join(SCRIPT_DIR, "certs", "fed-search", "proxy.priv.pem")),
@@ -5532,7 +5513,7 @@ def install(flavor):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument("FLAVOR", help="Which flavor to install (micro, mini, standard)", nargs="?", default="")
+    parser.add_argument("FLAVOR", help="Which flavor to install (local, federated, t2-install, t3-install)", nargs="?", default="")
     parser.add_argument("--k8s", action="store_true",
                         help="Deploy to a real Kubernetes cluster using 'kubectl' instead of 'minikube kubectl --'")
     parser.add_argument("--uninstall", action="store_true",

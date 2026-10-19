@@ -68,7 +68,7 @@ orthanc:
   kc_admin_password: "tupassword_keycloak"
   db_orthanc_password: "tupassword_db_orthanc"
   db_keycloak_password: "tupassword_db_keycloak"
-  kc_client_secret: "tupassword_client_secret"
+    # kc_client_secret: "tupassword_client_secret"
   svc_internal_user: "svc-internal"
   svc_internal_password: "tupassword_svc"
   auth_secret_key: "una_clave_larga_aleatoria_de_al_menos_32_chars"

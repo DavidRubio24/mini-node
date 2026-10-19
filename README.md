@@ -13,7 +13,6 @@ The installation script (`install.py`) automates the deployment of:
 - Kubeapps (application management)
 - Kubernetes Dashboard
 - DSWS Operator (workspace management)
-- Traefik (ingress controller)
 - cert-manager (SSL certificate management)
 
 ## Prerequisites
@@ -63,10 +62,11 @@ The following tools must be installed before running the installation:
    curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
    ```
 
-7. **Node.js / npm** *(required for orthanc-wrapper on production clusters)*
+7. **Node.js / npm** *(required for Jobman build steps and the Orthanc wrapper on production clusters)*
    ```bash
    sudo apt-get install nodejs npm
    ```
+   > Required before installing Jobman, because the installer builds/installs the Jobman frontend assets with Node.js/npm.
 
 ### Required Repositories
 
@@ -83,11 +83,12 @@ Some repositories must be cloned manually before running the installation:
   git clone --branch mininode https://github.com/EUCAIM/k8s-deploy-node.git
   ```
 
-- **jobman** — job manager service *(cloned inside k8s-deploy-node)*
+- **jobman** — job manager service *(cloned inside k8s-deploy-node; requires Node.js/npm to be installed first)*
   ```bash
   cd k8s-deploy-node
   git clone --depth 1 --branch v2.2.6 https://github.com/EUCAIM/jobman.git
   ```
+  The Jobman installation/build steps need Node.js and npm available in the environment.
 
 - **dataset-explorer** — web frontend *(cloned inside k8s-deploy-node)*
   ```bash
@@ -160,7 +161,7 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 3. **Run the installation**
    ```bash
-   python3 install.py <flavor>              # flavor: micro | mini | standard
+   python3 install.py <flavor>              # flavor: local | federated | t2-install | t3-install
    # or explicitly:
    python3 install.py <flavor> --release minikube
    ```
