@@ -158,10 +158,14 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
    ```bash
    minikube start --mount --mount-string="/home/ubuntu/<host-data-path>:/var/hostpath-provisioner"
    ```
-
-3. **Run the installation**
+3. **Find the best flavour for your installation**
+   - local: Keycloack, Dataset-service, Orthanc, Postgres, Dsws, Kubeapps, Guacamole and Jobman-services.
+   - federated: local + Federated-search and FTS.
+   - t2-install: Keycloack, Dataset-service, Postgres and FTS.
+   - t3-install: Keycloack, Dataset-service, Posgres, Dsws, Jobman-service and FTS.
+5. **Run the installation**
    ```bash
-   python3 install.py <flavor>              # flavor: local | federated 
+   python3 install.py <flavor>              # flavor: local | federated | t2-install | t3-install
    # or explicitly:
    python3 install.py <flavor> --release minikube
    ```
