@@ -78,17 +78,11 @@ Some repositories must be cloned manually before running the installation:
    cd mini-node
    ```
 
-- **k8s-deploy-node** — all Helm charts and Kubernetes manifests
+- **k8s-deploy-node** — Kubernetes manifests and bundled Jobman deployment assets for this integration branch
   ```bash
-  git clone --branch mininode https://github.com/EUCAIM/k8s-deploy-node.git
+  git clone --branch 11-integrate-jobman-mini-node https://github.com/EUCAIM/k8s-deploy-node.git
   ```
-
-- **jobman** — job manager service *(cloned inside k8s-deploy-node; requires Node.js/npm to be installed first)*
-  ```bash
-  cd k8s-deploy-node
-  git clone --depth 1 --branch v2.2.6 https://github.com/EUCAIM/jobman.git
-  ```
-  The Jobman installation/build steps need Node.js and npm available in the environment.
+  This branch already includes the `jobman-service/` manifests and related Jobman assets, so no separate `EUCAIM/jobman` clone is required.
 
 - **dataset-explorer** — web frontend *(cloned inside k8s-deploy-node)*
   ```bash
