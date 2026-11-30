@@ -57,7 +57,7 @@ oidc:
   redirect_uri: "https://[]/guacamole/"
   username_claim_type: "preferred_username"
   groups_claim_type: "groups"
-  node_name: "your_node_name"
+
 
 orthanc:
   patient_id_encryption_key: "your_secret_encryption_key_here"
