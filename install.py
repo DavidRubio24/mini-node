@@ -16,6 +16,7 @@ import sys
 
 from auth import AuthClient
 from config import *
+from keycloak_admin_api import KeycloakAdminAPIClient
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_FILE_PATH = "config.private.yaml"
@@ -836,6 +837,7 @@ class Auth_client_secrets():
         self.CLIENT_JOBMAN_SERVICE_SECRET = existing_secrets.get('jobman-service', generate_random_password(32))
         self.CLIENT_KUBERNETES_SECRET = existing_secrets.get('kubernetes', generate_random_password(32))
         self.CLIENT_KUBERNETES_OPERATOR_SECRET = existing_secrets.get('kubernetes-operator', generate_random_password(32))
+        self.CLIENT_DESKTOPS_CLEANER_SECRET = existing_secrets.get('desktops-cleaner', generate_random_password(32))
         self.CLIENT_ORTHANC_SECRET = existing_secrets.get('orthanc') or generate_random_password(32)
 
         if existing_secrets:
@@ -1241,6 +1243,7 @@ def install_keycloak(auth_client_secrets: Auth_client_secrets):
                 l = l.replace("{{ CLIENT_JOBMAN_SERVICE_SECRET }}", auth_client_secrets.CLIENT_JOBMAN_SERVICE_SECRET)
                 l = l.replace("{{ CLIENT_KUBERNETES_SECRET }}", auth_client_secrets.CLIENT_KUBERNETES_SECRET)
                 l = l.replace("{{ CLIENT_KUBERNETES_OPERATOR_SECRET }}", auth_client_secrets.CLIENT_KUBERNETES_OPERATOR_SECRET)
+                l = l.replace("{{ CLIENT_DESKTOPS_CLEANER_SECRET }}", auth_client_secrets.CLIENT_DESKTOPS_CLEANER_SECRET)
                 l = l.replace("{{ CLIENT_ORTHANC_SECRET }}", auth_client_secrets.CLIENT_ORTHANC_SECRET)
                 fout.write(l)
 
@@ -4464,7 +4467,7 @@ def install_fed_search(CONFIG):
             f"minikube kubectl -- create secret generic api-keys"
             f" --namespace federated-search"
             f" --from-literal=FOCUS_API_KEY={CONFIG.focus.focus_api_key}"
-            f" --from-literal=DATASET_SERVICE_AUTH_HEADER='{_auth_header}'"
+            f" --from-literal=DATASET_SERVICE_AUTH_HEADER='{_auth_header if _auth_header else f'Secret {CONFIG.focus.dataset_service_auth_header}'}'"
             f" --dry-run=client -o yaml | minikube kubectl -- apply -f -"
         )
         print(" Secret 'api-keys' applied")
@@ -5383,6 +5386,31 @@ def install_clinical_data_sql_db():
         os.chdir(prev_dir)
 
 
+def create_platform_admin_user(auth_client_secrets: Auth_client_secrets):
+    if CONFIG is None:
+        raise Exception("CONFIG is None")
+    if not hasattr(CONFIG, "platform_admin_username"):
+        print("Skipping platform admin creation because it's not defined in config.")
+        return
+
+    print(f"\n Creating platform admin user in Keycloak...")
+    auth_endpoint = f"https://{CONFIG.public_domain}/auth/realms/EUCAIM-NODE/protocol/openid-connect/token"
+    auth_client = AuthClient(auth_endpoint, 'dataset-service', login_as_service_account=True,
+                             client_secret=auth_client_secrets.CLIENT_DATASET_SERVICE_SECRET)
+    keycloak_admin_api_endpoint = f"https://{CONFIG.public_domain}/auth/admin/realms/EUCAIM-NODE/"
+    admin_client = KeycloakAdminAPIClient(auth_client, keycloak_admin_api_endpoint)
+
+    admin_client.createSpecialUser(
+        username = CONFIG.platform_admin_username,
+        email = CONFIG.platform_admin_email,
+        firstName = "Platform",
+        lastName = "Manager",
+        groupPaths = ["/cloud-services-and-security-management"]
+    )
+    admin_client.putPasswordToUser(CONFIG.platform_admin_username, CONFIG.platform_admin_password)
+    print(f" platform admin user successfully created in Keycloak")
+
+
 def uninstall_mini_node(config=None, purge_data=False):
     '''Uninstall resources deployed by this installer without touching core cluster components.'''
     print(f"\n{'='*80}")
@@ -5635,6 +5663,7 @@ def install(flavor):
 
     # Keycloak is installed in all flavors
     install_keycloak(auth_client_secrets)
+    create_platform_admin_user(auth_client_secrets)
 
     # Configure kube-apiserver with OIDC - done AFTER Keycloak so the OIDC issuer URL is reachable
     try:
