@@ -161,7 +161,7 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 3. **Run the installation**
    ```bash
-   python3 install.py <flavor>              # flavor: micro | mini | standard
+   python3 install.py <flavor>              # flavor: local | federated 
    # or explicitly:
    python3 install.py <flavor> --release minikube
    ```
