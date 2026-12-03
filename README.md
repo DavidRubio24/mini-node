@@ -15,6 +15,8 @@ The installation script (`install.py`) automates the deployment of:
 - DSWS Operator (workspace management)
 - cert-manager (SSL certificate management)
 
+For deployments using private/internal domains (such as `mininode.internal`) where Let's Encrypt cannot issue public certificates, companion scripts (`pre_install_tls.py` and `post_install_tls.py`) automate local Root CA creation, wildcard certificate generation, DNS resolution, and cluster-wide CA trust store injection.
+
 ## Prerequisites
 
 ### System Requirements
@@ -29,7 +31,7 @@ The following tools must be installed before running the installation:
 1. **Python 3** with dependencies
    ```bash
    sudo apt-get update
-   sudo apt-get -y install python3 python3-pip python3-yaml
+   sudo apt-get -y install python3 python3-pip python3-yaml openssl
    ```
 
 2. **Git** (version control)
@@ -102,11 +104,11 @@ Some repositories must be cloned manually before running the installation:
    - Contains: domain, passwords, database settings, OIDC configuration, etc.
    
    The first time you must create your own private copy from the template  
-   and adjust the values in your copy according to your deployment case using your favorite editor, mke sure to update at least:
+   and adjust the values in your copy according to your deployment case using your favorite editor, make sure to update at least:
    - `host_path`: must match the host directory mounted into Minikube (e.g., `/home/ubuntu/<host-data-path>/`).
-   - `public_domain`: your node's domain (or `"localhost"` for local/tunneled access).
+   - `public_domain`: your node's domain (e.g., a public DNS domain for Let's Encrypt, or a private domain such as `"mininode.internal"`).
    - `oidc`: replace all `[]` placeholders in `authorization_endpoint`, `jwks_endpoint`, `issuer`, and `redirect_uri` with your `public_domain`.
-   ```
+   ```bash
    cp config.yaml config.private.yaml
    nano config.private.yaml
    ```
@@ -120,14 +122,14 @@ Some repositories must be cloned manually before running the installation:
    - Default if empty in minikube mode: `kubeserver.localdomain:8443`.
    - Default if empty in `--k8s` mode: `kubeserver.localdomain:6443`.
 
-    Optional fields for NFS host path mounting in `--k8s` mode:
-    ```yaml
+   Optional fields for NFS host path mounting in `--k8s` mode:
+   ```yaml
    nfs_server: "kubeserver.localdomain"
-    nfs_share: "/pv"
-    ```
-    Notes:
-    - Prefer a private/internal IP in `nfs_server`.
-    - If `nfs_server` is empty, installer tries `managed-nfs-storage` StorageClass parameters.
+   nfs_share: "/pv"
+   ```
+   Notes:
+   - Prefer a private/internal IP in `nfs_server`.
+   - If `nfs_server` is empty, installer tries `managed-nfs-storage` StorageClass parameters.
 
 2. **eucaim-node-realm.private.json** - Keycloak realm configuration
    - Template: `eucaim-node-realm.json`
@@ -152,24 +154,40 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 1. **Prepare the environment**
    - Ensure all required software has been installed *(see [Required Software](#required-software) above)*.
-   - Ensure all required repositories has been downloaded *(see [Required Repositories](#required-repositories) above)*.
+   - Ensure all required repositories have been downloaded *(see [Required Repositories](#required-repositories) above)*.
    - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*.
 
 2. **Start Minikube** with the host data folder mounted
    ```bash
    minikube start --mount --mount-string="/home/ubuntu/<host-data-path>:/var/hostpath-provisioner"
    ```
-3. **Find the best flavour for your installation**
-   - local: Keycloack, Dataset-service, Orthanc, Postgres, Dsws, Kubeapps, Guacamole and Jobman-services.
-   - federated: local + Federated-search and FTS.
-   - t2-install: Keycloack, Dataset-service, Postgres and FTS.
-   - t3-install: Keycloack, Dataset-service, Posgres, Dsws, Jobman-service and FTS.
+
+3. *(Optional — Private / Internal Domains Only)* **Generate local PKI and DNS entries**
+   - Skip this step if `public_domain` is a publicly resolvable domain using Let's Encrypt.
+   - If `public_domain` is an internal domain (e.g., `mininode.internal`), run `pre_install_tls.py` before `install.py` to generate a local Root CA (`certs.private/ca.crt`), a wildcard leaf certificate (`*.<public_domain>`), populate `root_crt_pem` in `config.private.yaml`, trust the CA on the host, and configure `/etc/hosts` on both the host and Minikube VM:
+   ```bash
+   python3 pre_install_tls.py --config config.private.yaml --mode minikube
+   ```
+
+4. **Find the best flavour for your installation**
+   - `local`: Keycloak, Dataset-service, Orthanc, Postgres, Dsws, Kubeapps, Guacamole and Jobman-services.
+   - `federated`: `local` + Federated-search and FTS.
+   - `t2-install`: Keycloak, Dataset-service, Postgres and FTS.
+   - `t3-install`: Keycloak, Dataset-service, Postgres, Dsws, Jobman-service and FTS.
+
 5. **Run the installation**
    ```bash
    python3 install.py <flavor>              # flavor: local | federated | t2-install | t3-install
    # or explicitly:
    python3 install.py <flavor> --release minikube
    ```
+
+6. *(Optional — Private / Internal Domains Only)* **Configure cluster OIDC CA trust, Ingress TLS, and workload trust stores**
+   - If using a private/internal domain, run `post_install_tls.py` after `install.py` completes:
+   ```bash
+   python3 post_install_tls.py --config config.private.yaml --mode minikube
+   ```
+   - See [Private / Internal Domain TLS Setup](#private--internal-domain-tls-setup) below for details and browser Root CA import instructions.
 
 ---
 
@@ -178,21 +196,49 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 1. **Prepare the environment**
    - Ensure all required software has been installed *(see [Required Software](#required-software) above)*.
      Ensure `kubectl` is configured for the target cluster: `kubectl cluster-info`
-   - Ensure all required repositories has been downloaded *(see [Required Repositories](#required-repositories) above)*.
+   - Ensure all required repositories have been downloaded *(see [Required Repositories](#required-repositories) above)*.
    - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*.
+   - *(Optional — Private / Internal Domains Only)* If `public_domain` is not publicly resolvable, run `python3 pre_install_tls.py --config config.private.yaml --mode k8s` first.
    
 2. **Run the installation**
    ```bash
    python3 install.py <flavor> --k8s
    ```
 
+3. *(Optional — Private / Internal Domains Only)* **Configure Ingress TLS and workload trust stores**
+   ```bash
+   python3 post_install_tls.py --config config.private.yaml --mode k8s
+   ```
+
    > **Manual steps for production clusters:**
-   > - **OIDC kube-apiserver**: Configure OIDC flags on the API server (see installer output for details)
+   > - **OIDC kube-apiserver**: Configure OIDC flags on the API server (see installer output for details; if using a private CA, also pass `--oidc-ca-file=/etc/kubernetes/pki/oidc-ca.crt`)
    > - **Orthanc wrapper**: The installer extracts files and runs `npm install` locally
    >   using `{host_path}/orthanc/orthanc-wrapper/`. Ensure `npm` is available on the machine.
    > - **Bindfs mounts**: Set up manually on cluster nodes if datalake symlink resolution is needed
    > - **Ingress**: Ensure an ingress controller (nginx) is installed in the cluster
 
+
+## Private / Internal Domain TLS Setup
+
+By default, `install.py` relies on `cert-manager` and Let's Encrypt (`letsencrypt-prod`), which requires `public_domain` to be reachable from the public internet on ports `80` and `443`. When deploying on a private or air-gapped domain (such as `mininode.internal`), `pre_install_tls.py` and `post_install_tls.py` automate end-to-end TLS trust without modifying `install.py`:
+
+- **`pre_install_tls.py`** (run before `install.py`):
+  - Generates a persistent 10-year Root CA (`certs.private/ca.crt`, `certs.private/ca.key`) and a wildcard leaf certificate (`certs.private/tls.crt`, `certs.private/tls.key`) with SANs for `<public_domain>` and `*.<public_domain>`.
+  - Writes the Root CA certificate into `root_crt_pem` inside `config.private.yaml`.
+  - Installs the Root CA into `/usr/local/share/ca-certificates/` on the host and adds `<public_domain>`, `auth.<public_domain>`, and `harbor.<public_domain>` to `/etc/hosts` on the host and Minikube VM.
+- **`post_install_tls.py`** (run after `install.py`):
+  - Copies `ca.crt` into Minikube and configures `--oidc-ca-file=/var/lib/minikube/certs/oidc-ca.crt` on `kube-apiserver` so Kubernetes validates Keycloak OIDC tokens (required by Kubeapps).
+  - Adds a `hosts` block to CoreDNS so in-cluster pods resolve `<public_domain>` and its subdomains directly to the Ingress IP.
+  - Strips `cert-manager.io/cluster-issuer` annotations and populates all Ingress TLS secrets across namespaces with the local wildcard certificate.
+  - Mounts the `mininode-ca` ConfigMap and sets `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` on `kubeapps`, `dataset-service`, `orthanc`, and `dsws-operator` (`dsws-operator-chaimeleon-operator` admission webhook).
+  - Injects an `initContainer` into Guacamole to import `ca.crt` into Java's `cacerts` truststore via `keytool`.
+  - Patches `/var/on-event-jobs/*.yaml` job templates on the `dataset-service` PVC so asynchronous user-provisioning jobs trust Keycloak when configuring API tokens.
+
+### Client Browser Setup (Private CA)
+
+To access `https://<public_domain>` from your browser without TLS warnings, import `certs.private/ca.crt` into your browser's **Authorities** certificate store:
+- **Chrome / Chromium**: Open *Settings → Privacy and security → Security → Manage certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this certificate for identifying websites**.
+- **Firefox**: Open *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this CA to identify websites**.
 
 
 ## Security Notes
@@ -200,5 +246,6 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
  **Never commit these files to public repositories:**
 - `config.private.yaml`
 - `eucaim-node-realm.private.json`
+- `certs.private/` (`ca.key`, `tls.key`, and generated private certificates)
 - Any files ending in `.private.*`
 - Password files like `guacamole-eucaim-user-creator-password.txt`
