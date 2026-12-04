@@ -9,11 +9,9 @@ Run this script BEFORE `install.py` to:
 1. Generate a persistent local Root CA (`certs.private/ca.crt`, `certs.private/ca.key`)
    and a wildcard leaf certificate (`certs.private/tls.crt`, `certs.private/tls.key`)
    covering `<public_domain>` and `*.<public_domain>`.
-2. Inject the Root CA PEM into `root_crt_pem` inside `config.private.yaml` so
-   `install.py` configures Keycloak and platform trust stores with it.
-3. Install the Root CA into the host OS trust store (`/usr/local/share/ca-certificates/`)
+2. Install the Root CA into the host OS trust store (`/usr/local/share/ca-certificates/`)
    so host tools (`curl`, `python3`, `kubectl`, `helm`) trust the domain during setup.
-4. Configure `/etc/hosts` entries on both the host machine and the Minikube VM
+3. Configure `/etc/hosts` entries on both the host machine and the Minikube VM
    so `<public_domain>`, `auth.<public_domain>`, and `harbor.<public_domain>`
    resolve to the cluster Ingress IP.
 
@@ -35,10 +33,10 @@ CA_SYSTEM_PATH = Path("/usr/local/share/ca-certificates/mininode-ca.crt")
 HOSTS_MARKER = "# mini-node-private-domain"
 
 
-def run(cmd: list[str], input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def run(command_arguments: list[str], input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
     """Execute a subprocess command with captured stdout/stderr."""
     return subprocess.run(
-        cmd,
+        command_arguments,
         input=input_text,
         text=True,
         stdout=subprocess.PIPE,
@@ -58,27 +56,27 @@ def load_config(config_path: Path) -> dict:
     return yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
 
 
-def detect_minikube(mode: str | None, cfg: dict) -> bool:
+def detect_minikube(mode: str | None, configuration: dict) -> bool:
     """Determine whether the target deployment is Minikube or an external Kubernetes cluster."""
     if mode == "minikube":
         return True
     if mode == "k8s":
         return False
-    ip = (cfg.get("kubeapiserver_ip") or "").strip()
-    if ip.startswith("192.168.49."):
+    ip_address = (configuration.get("kubeapiserver_ip") or "").strip()
+    if ip_address.startswith("192.168.49."):
         return True
     return run(["minikube", "status"], check=False).returncode == 0
 
 
-def get_cluster_ip(cfg: dict, is_minikube: bool) -> str:
+def get_cluster_ip(configuration: dict, is_minikube: bool) -> str:
     """Resolve the IP address where the Ingress controller accepts HTTPS traffic."""
     if is_minikube:
-        res = run(["minikube", "ip"], check=False)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    raw = (cfg.get("kubeapiserver_ip") or "").strip()
-    if raw:
-        return raw.split(":")[0]
+        command_result = run(["minikube", "ip"], check=False)
+        if command_result.returncode == 0 and command_result.stdout.strip():
+            return command_result.stdout.strip()
+    configured_ip = (configuration.get("kubeapiserver_ip") or "").strip()
+    if configured_ip:
+        return configured_ip.split(":")[0]
     return "127.0.0.1"
 
 
@@ -90,27 +88,28 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
         force_renew: If True, overwrite existing CA and leaf keypairs.
 
     Returns:
-        Tuple of `(ca_crt, ca_key, tls_crt, tls_key)` file paths.
+        Paths to the CA certificate, CA private key, TLS certificate, and TLS private key.
     """
     CERTS_DIR.mkdir(parents=True, exist_ok=True)
-    ca_key = CERTS_DIR / "ca.key"
-    ca_crt = CERTS_DIR / "ca.crt"
-    tls_key = CERTS_DIR / "tls.key"
-    tls_crt = CERTS_DIR / "tls.crt"
+    ca_private_key_path = CERTS_DIR / "ca.key"
+    ca_certificate_path = CERTS_DIR / "ca.crt"
+    tls_private_key_path = CERTS_DIR / "tls.key"
+    tls_certificate_path = CERTS_DIR / "tls.crt"
 
     # 1. Generate a 10-year self-signed Root CA if missing or renewal is requested.
-    if force_renew or not ca_key.exists() or not ca_crt.exists():
+    if force_renew or not ca_private_key_path.exists() or not ca_certificate_path.exists():
+        # openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 -subj "/CN=EUCAIM Mini-Node Private Root CA (mininode.internal)" -keyout certs.private/ca.key -out certs.private/ca.crt
         run([
             "openssl", "req", "-x509", "-new", "-nodes",
             "-newkey", "rsa:4096", "-sha256", "-days", "3650",
             "-subj", f"/CN=EUCAIM Mini-Node Private Root CA ({domain})",
-            "-keyout", str(ca_key),
-            "-out", str(ca_crt),
+            "-keyout", str(ca_private_key_path),
+            "-out", str(ca_certificate_path),
         ])
 
     # 2. Generate a leaf certificate signed by the Root CA with SANs for both
     #    the apex domain and all first-level subdomains (auth.*, harbor.*, etc.).
-    if force_renew or not tls_key.exists() or not tls_crt.exists():
+    if force_renew or not tls_private_key_path.exists() or not tls_certificate_path.exists():
         csr_path = CERTS_DIR / "tls.csr"
         ext_path = CERTS_DIR / "tls.ext"
         ext_path.write_text(
@@ -123,20 +122,22 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
             f"DNS.2 = *.{domain}\n",
             encoding="utf-8",
         )
+        # openssl req -new -nodes -newkey rsa:2048 -subj "/CN=mininode.internal" -keyout certs.private/tls.key -out certs.private/tls.csr    # replace mininode.internal with the configured domain
         run([
             "openssl", "req", "-new", "-nodes",
             "-newkey", "rsa:2048",
             "-subj", f"/CN={domain}",
-            "-keyout", str(tls_key),
+            "-keyout", str(tls_private_key_path),
             "-out", str(csr_path),
         ])
+        # openssl x509 -req -in certs.private/tls.csr -CA certs.private/ca.crt -CAkey certs.private/ca.key -CAcreateserial -out certs.private/tls.crt -days 825 -sha256 -extfile certs.private/tls.ext
         run([
             "openssl", "x509", "-req",
             "-in", str(csr_path),
-            "-CA", str(ca_crt),
-            "-CAkey", str(ca_key),
+            "-CA", str(ca_certificate_path),
+            "-CAkey", str(ca_private_key_path),
             "-CAcreateserial",
-            "-out", str(tls_crt),
+            "-out", str(tls_certificate_path),
             "-days", "825",
             "-sha256",
             "-extfile", str(ext_path),
@@ -144,43 +145,39 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
         csr_path.unlink(missing_ok=True)
         ext_path.unlink(missing_ok=True)
 
-    return ca_crt, ca_key, tls_crt, tls_key
+    return ca_certificate_path, ca_private_key_path, tls_certificate_path, tls_private_key_path
 
 
-def sync_root_crt_to_config(config_path: Path, ca_crt: Path) -> None:
-    """Write the Root CA PEM certificate into `root_crt_pem` in `config.private.yaml`."""
-    data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    pem = ca_crt.read_text(encoding="utf-8").strip()
-    if (data.get("root_crt_pem") or "").strip() != pem:
-        data["root_crt_pem"] = pem + "\n"
-        config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-
-
-def install_host_trust_store(ca_crt: Path) -> None:
+def install_host_trust_store(ca_certificate_path: Path) -> None:
     """Install the Root CA into the Ubuntu/Debian system CA trust bundle."""
-    run(["sudo", "cp", str(ca_crt), str(CA_SYSTEM_PATH)])
+    # sudo cp certs.private/ca.crt /usr/local/share/ca-certificates/mininode-ca.crt
+    run(["sudo", "cp", str(ca_certificate_path), str(CA_SYSTEM_PATH)])
+    # sudo update-ca-certificates
     run(["sudo", "update-ca-certificates"])
 
 
 def update_host_etc_hosts(target_ip: str, domain: str) -> None:
     """Idempotently map `domain` and its subdomains to `target_ip` in `/etc/hosts`."""
     hosts_path = Path("/etc/hosts")
-    entry = f"{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}\n"
+    hosts_entry = f"{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}\n"
     lines = [
         line for line in hosts_path.read_text(encoding="utf-8").splitlines(keepends=True)
         if HOSTS_MARKER not in line and f" {domain}" not in line
     ]
-    lines.append(entry)
+    lines.append(hosts_entry)
     run(["sudo", "tee", "/etc/hosts"], input_text="".join(lines))
 
 
 def update_minikube_etc_hosts(target_ip: str, domain: str) -> None:
     """Idempotently map `domain` and its subdomains inside the Minikube node's `/etc/hosts`."""
-    remote_cmd = (
+    # This is intentionally a shell string: `minikube ssh` runs it inside the VM.
+    # Shell form (the Python values are substituted before it is sent):
+    # sudo sed -i '/# mini-node-private-domain/d' /etc/hosts && echo '192.168.49.2 mininode.internal auth.mininode.internal harbor.mininode.internal # mini-node-private-domain' | sudo tee -a /etc/hosts >/dev/null
+    remote_command = (
         f"sudo sed -i '/{HOSTS_MARKER}/d' /etc/hosts && "
         f"echo '{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}' | sudo tee -a /etc/hosts >/dev/null"
     )
-    run(["minikube", "ssh", remote_cmd])
+    run(["minikube", "ssh", remote_command])
 
 
 def main() -> None:
@@ -203,27 +200,25 @@ def main() -> None:
         action="store_true",
         help="Regenerate the local Root CA and leaf certificate even if they already exist.",
     )
-    args = parser.parse_args()
+    parsed_arguments = parser.parse_args()
 
-    config_path = Path(args.config).resolve()
-    cfg = load_config(config_path)
-    domain = (cfg.get("public_domain") or "").strip()
+    config_path = Path(parsed_arguments.config).resolve()
+    configuration = load_config(config_path)
+    domain = (configuration.get("public_domain") or "").strip()
     if not domain:
         print("Error: `public_domain` is empty in configuration file.", file=sys.stderr)
         sys.exit(1)
 
-    is_minikube = detect_minikube(args.mode, cfg)
-    cluster_ip = get_cluster_ip(cfg, is_minikube)
+    is_minikube = detect_minikube(parsed_arguments.mode, configuration)
+    cluster_ip = get_cluster_ip(configuration, is_minikube)
 
-    ca_crt, _, _, _ = ensure_pki(domain, force_renew=args.force_renew)
-    sync_root_crt_to_config(config_path, ca_crt)
-    install_host_trust_store(ca_crt)
+    ca_certificate_path, _, _, _ = ensure_pki(domain, force_renew=parsed_arguments.force_renew)
+    install_host_trust_store(ca_certificate_path)
     update_host_etc_hosts(cluster_ip, domain)
     if is_minikube:
         update_minikube_etc_hosts(cluster_ip, domain)
 
     print(f"[OK] Prepared private PKI for '{domain}' ({cluster_ip}) in {CERTS_DIR}")
-    print(f"[OK] Synced root_crt_pem into {config_path}")
 
 
 if __name__ == "__main__":

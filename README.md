@@ -164,7 +164,7 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 3. *(Optional — Private / Internal Domains Only)* **Generate local PKI and DNS entries**
    - Skip this step if `public_domain` is a publicly resolvable domain using Let's Encrypt.
-   - If `public_domain` is an internal domain (e.g., `mininode.internal`), run `pre_install_tls.py` before `install.py` to generate a local Root CA (`certs.private/ca.crt`), a wildcard leaf certificate (`*.<public_domain>`), populate `root_crt_pem` in `config.private.yaml`, trust the CA on the host, and configure `/etc/hosts` on both the host and Minikube VM:
+   - If `public_domain` is an internal domain (e.g., `mininode.internal`), run `pre_install_tls.py` before `install.py` to generate a local Root CA (`certs.private/ca.crt`), a wildcard leaf certificate (`*.<public_domain>`), trust the CA on the host, and configure `/etc/hosts` on both the host and Minikube VM:
    ```bash
    python3 pre_install_tls.py --config config.private.yaml --mode minikube
    ```
@@ -224,7 +224,6 @@ By default, `install.py` relies on `cert-manager` and Let's Encrypt (`letsencryp
 
 - **`pre_install_tls.py`** (run before `install.py`):
   - Generates a persistent 10-year Root CA (`certs.private/ca.crt`, `certs.private/ca.key`) and a wildcard leaf certificate (`certs.private/tls.crt`, `certs.private/tls.key`) with SANs for `<public_domain>` and `*.<public_domain>`.
-  - Writes the Root CA certificate into `root_crt_pem` inside `config.private.yaml`.
   - Installs the Root CA into `/usr/local/share/ca-certificates/` on the host and adds `<public_domain>`, `auth.<public_domain>`, and `harbor.<public_domain>` to `/etc/hosts` on the host and Minikube VM.
 - **`post_install_tls.py`** (run after `install.py`):
   - Copies `ca.crt` into Minikube and configures `--oidc-ca-file=/var/lib/minikube/certs/oidc-ca.crt` on `kube-apiserver` so Kubernetes validates Keycloak OIDC tokens (required by Kubeapps).
