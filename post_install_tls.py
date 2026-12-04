@@ -66,6 +66,7 @@ def namespace_exists(namespace: str) -> bool:
 
 def configure_minikube_apiserver_oidc_ca(ca_certificate_path: Path) -> None:
     """Configure `--oidc-ca-file` on Minikube's `kube-apiserver` static pod manifest."""
+    print("[INFO] Configuring Kubernetes API server OIDC CA trust...", flush=True)
     # minikube cp certs.private/ca.crt /var/lib/minikube/certs/oidc-ca.crt
     run(["minikube", "cp", str(ca_certificate_path), "/var/lib/minikube/certs/oidc-ca.crt"])
     python_patch_script = (
@@ -88,6 +89,7 @@ def configure_minikube_apiserver_oidc_ca(ca_certificate_path: Path) -> None:
 
 def configure_coredns_hosts(cluster_ip: str, domain: str) -> None:
     """Add static host entries to CoreDNS so in-cluster pods resolve `domain`."""
+    print("[INFO] Configuring in-cluster DNS...", flush=True)
     command_result = run(["kubectl", "get", "configmap", "coredns", "-n", "kube-system", "-o", "json"], check=False)
     if command_result.returncode != 0:
         return
@@ -113,6 +115,7 @@ def configure_coredns_hosts(cluster_ip: str, domain: str) -> None:
 
 def apply_tls_secrets_and_ingresses(tls_certificate_path: Path, tls_private_key_path: Path) -> None:
     """Replace `cert-manager` issuers with the local wildcard TLS Secret across all namespaces."""
+    print("[INFO] Updating ingress TLS secrets...", flush=True)
     certificate_base64 = base64.b64encode(tls_certificate_path.read_bytes()).decode("ascii")
     private_key_base64 = base64.b64encode(tls_private_key_path.read_bytes()).decode("ascii")
 
@@ -156,6 +159,7 @@ def apply_tls_secrets_and_ingresses(tls_certificate_path: Path, tls_private_key_
 
 def ensure_ca_configmap(namespace: str, ca_certificate_path: Path) -> None:
     """Create or update the `mininode-ca` ConfigMap containing the CA certificate in `namespace`."""
+    print(f"[INFO] Installing CA trust in namespace {namespace}...", flush=True)
     config_map_object = {
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -211,7 +215,9 @@ def patch_guacamole_java_ca(ca_certificate_path: Path) -> None:
     resulting keystore into the main container.
     """
     if not namespace_exists("guacamole"):
+        print("[INFO] Skipping Guacamole CA setup; namespace not found.", flush=True)
         return
+    print("[INFO] Configuring Guacamole Java CA trust...", flush=True)
     ensure_ca_configmap("guacamole", ca_certificate_path)
     command_result = run(["kubectl", "get", "deployment", "-n", "guacamole", "-o", "json"], check=False)
     if command_result.returncode != 0:
@@ -276,7 +282,9 @@ def patch_dss_job_templates() -> None:
     itself must mount `mininode-ca` for `set_api_token.py` to reach Keycloak over HTTPS.
     """
     if not namespace_exists("dataset-service"):
+        print("[INFO] Skipping Dataset Service job templates; namespace not found.", flush=True)
         return
+    print("[INFO] Updating Dataset Service job templates...", flush=True)
     pod_result = run([
         "kubectl", "get", "pod", "-n", "dataset-service",
         "-l", "app=dataset-service-backend",
@@ -377,6 +385,7 @@ def main() -> None:
     cluster_ip = get_cluster_ip(configuration, is_minikube)
 
     ca_certificate_path, _, tls_certificate_path, tls_private_key_path = ensure_pki(domain)
+    print(f"[INFO] Applying private TLS configuration for {domain}...", flush=True)
 
     if is_minikube:
         configure_minikube_apiserver_oidc_ca(ca_certificate_path)
@@ -392,6 +401,7 @@ def main() -> None:
     for namespace, deployments in ENV_CA_WORKLOADS.items():
         if not namespace_exists(namespace):
             continue
+        print(f"[INFO] Configuring workload CA trust in {namespace}...", flush=True)
         ensure_ca_configmap(namespace, ca_certificate_path)
         for deployment_name in deployments:
             patch_deployment_env_ca(namespace, deployment_name)
@@ -402,6 +412,7 @@ def main() -> None:
     for namespace, deployments in ENV_CA_WORKLOADS.items():
         if not namespace_exists(namespace):
             continue
+        print(f"[INFO] Waiting for deployments in {namespace} to roll out...", flush=True)
         for deployment_name in deployments:
             run(["kubectl", "rollout", "status", f"deployment/{deployment_name}", "-n", namespace], check=False)
 
