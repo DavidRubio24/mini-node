@@ -98,6 +98,7 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
 
     # 1. Generate a 10-year self-signed Root CA if missing or renewal is requested.
     if force_renew or not ca_private_key_path.exists() or not ca_certificate_path.exists():
+        print("[INFO] Generating private Root CA...", flush=True)
         # openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 -subj "/CN=EUCAIM Mini-Node Private Root CA (mininode.internal)" -keyout certs.private/ca.key -out certs.private/ca.crt
         run([
             "openssl", "req", "-x509", "-new", "-nodes",
@@ -110,6 +111,7 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
     # 2. Generate a leaf certificate signed by the Root CA with SANs for both
     #    the apex domain and all first-level subdomains (auth.*, harbor.*, etc.).
     if force_renew or not tls_private_key_path.exists() or not tls_certificate_path.exists():
+        print(f"[INFO] Generating TLS certificate for {domain}...", flush=True)
         csr_path = CERTS_DIR / "tls.csr"
         ext_path = CERTS_DIR / "tls.ext"
         ext_path.write_text(
@@ -150,6 +152,7 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
 
 def install_host_trust_store(ca_certificate_path: Path) -> None:
     """Install the Root CA into the Ubuntu/Debian system CA trust bundle."""
+    print("[INFO] Installing Root CA in the host trust store (sudo may prompt)...", flush=True)
     # sudo cp certs.private/ca.crt /usr/local/share/ca-certificates/mininode-ca.crt
     run(["sudo", "cp", str(ca_certificate_path), str(CA_SYSTEM_PATH)])
     # sudo update-ca-certificates
@@ -158,6 +161,7 @@ def install_host_trust_store(ca_certificate_path: Path) -> None:
 
 def update_host_etc_hosts(target_ip: str, domain: str) -> None:
     """Idempotently map `domain` and its subdomains to `target_ip` in `/etc/hosts`."""
+    print(f"[INFO] Mapping {domain} to {target_ip} in host /etc/hosts (sudo may prompt)...", flush=True)
     hosts_path = Path("/etc/hosts")
     hosts_entry = f"{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}\n"
     lines = [
@@ -170,12 +174,14 @@ def update_host_etc_hosts(target_ip: str, domain: str) -> None:
 
 def update_minikube_etc_hosts(target_ip: str, domain: str) -> None:
     """Idempotently map `domain` and its subdomains inside the Minikube node's `/etc/hosts`."""
-    # This is intentionally a shell string: `minikube ssh` runs it inside the VM.
-    # Shell form (the Python values are substituted before it is sent):
-    # sudo sed -i '/# mini-node-private-domain/d' /etc/hosts && echo '192.168.49.2 mininode.internal auth.mininode.internal harbor.mininode.internal # mini-node-private-domain' | sudo tee -a /etc/hosts >/dev/null
+    print(f"[INFO] Mapping {domain} to {target_ip} in Minikube /etc/hosts...", flush=True)
+    # Rewrite the mounted file contents in place; avoid sed -i's rename and avoid
+    # piping host stdin through minikube ssh (which can block at sudo/SSH).
     remote_command = (
-        f"sudo sed -i '/{HOSTS_MARKER}/d' /etc/hosts && "
-        f"echo '{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}' | sudo tee -a /etc/hosts >/dev/null"
+        "sudo sh -c \"grep -vF '# mini-node-private-domain' /etc/hosts "
+        f"| grep -vF ' {domain}' > /tmp/mini-node-hosts && "
+        f"printf '%s\\n' '{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}' "
+        ">> /tmp/mini-node-hosts && cat /tmp/mini-node-hosts > /etc/hosts\""
     )
     run(["minikube", "ssh", remote_command])
 
@@ -211,6 +217,7 @@ def main() -> None:
 
     is_minikube = detect_minikube(parsed_arguments.mode, configuration)
     cluster_ip = get_cluster_ip(configuration, is_minikube)
+    print(f"[INFO] Preparing private TLS for {domain} at {cluster_ip}...", flush=True)
 
     ca_certificate_path, _, _, _ = ensure_pki(domain, force_renew=parsed_arguments.force_renew)
     install_host_trust_store(ca_certificate_path)
