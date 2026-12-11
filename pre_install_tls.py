@@ -56,16 +56,32 @@ def load_config(config_path: Path) -> dict:
     return yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
 
 
+def is_minikube_environment(configuration: dict) -> bool:
+    """Return True if configuration or active tooling points to a Minikube cluster."""
+    ip_address = (configuration.get("kubeapiserver_ip") or "").strip()
+    if ip_address.startswith("192.168.49."):
+        return True
+    kubectl_context_result = run(["kubectl", "config", "current-context"], check=False)
+    if kubectl_context_result.returncode == 0 and kubectl_context_result.stdout.strip() == "minikube":
+        return True
+    return run(["minikube", "status"], check=False).returncode == 0
+
+
 def detect_minikube(mode: str | None, configuration: dict) -> bool:
     """Determine whether the target deployment is Minikube or an external Kubernetes cluster."""
     if mode == "minikube":
         return True
     if mode == "k8s":
+        if is_minikube_environment(configuration):
+            print(
+                "[WARN] --mode k8s was specified, but a Minikube cluster was detected. "
+                "Minikube-specific steps (Minikube /etc/hosts and kube-apiserver OIDC CA configuration) "
+                "will be skipped; re-run with `--mode minikube` or omit `--mode` for Minikube.",
+                file=sys.stderr,
+                flush=True,
+            )
         return False
-    ip_address = (configuration.get("kubeapiserver_ip") or "").strip()
-    if ip_address.startswith("192.168.49."):
-        return True
-    return run(["minikube", "status"], check=False).returncode == 0
+    return is_minikube_environment(configuration)
 
 
 def get_cluster_ip(configuration: dict, is_minikube: bool) -> str:
