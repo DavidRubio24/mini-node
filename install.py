@@ -18,6 +18,7 @@ import zipfile
 from auth import AuthClient
 from config import *
 from keycloak_admin_api import KeycloakAdminAPIClient
+import private_tls
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_FILE_PATH = "config.private.yaml"
@@ -5812,7 +5813,16 @@ if __name__ == '__main__':
                         help="Remove resources installed by this script (keeps core cluster components)")
     parser.add_argument("--purge-data", action="store_true",
                         help="With --uninstall, also remove mini-node data under host_path")
+    parser.add_argument("--private-tls", action="store_true",
+                        help="Generate a local Root CA and wildcard TLS certificate and configure cluster CA trust (for private/internal domains)")
+    parser.add_argument("--private-tls-only", action="store_true",
+                        help="Run only private TLS host preparation and cluster CA trust setup without deploying services")
+    parser.add_argument("--force-renew-tls", action="store_true",
+                        help="With --private-tls or --private-tls-only, regenerate the local Root CA and wildcard certificate")
     args = parser.parse_args()
+
+    if args.force_renew_tls and not (args.private_tls or args.private_tls_only):
+        parser.error("--force-renew-tls requires --private-tls or --private-tls-only")
 
     if args.k8s:
         KUBECTL = "kubectl"
@@ -5828,6 +5838,23 @@ if __name__ == '__main__':
         uninstall_mini_node(config=CONFIG, purge_data=args.purge_data)
         exit(0)
 
+    private_tls_domain = (getattr(CONFIG, "public_domain", "") or "").strip()
+    private_tls_apiserver_ip = (getattr(CONFIG, "kubeapiserver_ip", "") or "").strip()
+
+    if args.private_tls_only:
+        private_tls.prepare_private_tls(
+            private_tls_domain,
+            private_tls_apiserver_ip,
+            is_minikube=USE_MINIKUBE,
+            force_renew=args.force_renew_tls,
+        )
+        private_tls.configure_cluster_private_tls(
+            private_tls_domain,
+            private_tls_apiserver_ip,
+            is_minikube=USE_MINIKUBE,
+        )
+        exit(0)
+
     flavor = str(args.FLAVOR).lower()
     while flavor not in FLAVORS:
         print("Unknown flavor, please select one option:")
@@ -5840,6 +5867,21 @@ if __name__ == '__main__':
         except (ValueError, IndexError): flavor = ""
     print(flavor)
 
+    if args.private_tls:
+        private_tls.prepare_private_tls(
+            private_tls_domain,
+            private_tls_apiserver_ip,
+            is_minikube=USE_MINIKUBE,
+            force_renew=args.force_renew_tls,
+        )
+
     install(flavor)
+
+    if args.private_tls:
+        private_tls.configure_cluster_private_tls(
+            private_tls_domain,
+            private_tls_apiserver_ip,
+            is_minikube=USE_MINIKUBE,
+        )
 
     exit(0)
