@@ -1,46 +1,18 @@
-#!/usr/bin/env python3
-"""Post-installation TLS and CA trust configuration for private/internal mini-node domains.
+"""Private/internal domain PKI, DNS, and cluster CA trust helpers for mini-node.
 
-Run this script AFTER `install.py` completes to configure every internal cluster
-component that communicates over HTTPS with `<public_domain>` (hairpin OIDC/API calls):
-
-1. `kube-apiserver` OIDC CA trust: Copies `ca.crt` into the Minikube control plane
-   and passes `--oidc-ca-file=/var/lib/minikube/certs/oidc-ca.crt` (or updates
-   `AuthenticationConfiguration` when `--authentication-config` is used) so
-   Kubernetes validates OIDC tokens issued by Keycloak (required by Kubeapps).
-2. CoreDNS internal resolution: Consolidates `hosts` directives in the `coredns`
-   ConfigMap into a single block so pods resolve `<public_domain>`,
-   `auth.<public_domain>`, and `harbor.<public_domain>` directly to the cluster
-   Ingress IP without breaking existing entries such as `host.minikube.internal`.
-3. Ingress TLS certificates: Strips `cert-manager.io/cluster-issuer` annotations
-   (preventing failed ACME HTTP-01 challenges), deletes stale cert-manager
-   `Certificate`/`Order` objects for those secrets, and populates all referenced
-   TLS Secrets across every namespace with the local wildcard certificate.
-4. Python/Go/Node.js workload CA trust: Mounts the `mininode-ca` ConfigMap and
-   sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS` on
-   `kubeapps` (including `kubeapps-internal-kubeappsapis` and
-   `kubeapps-internal-apprepository-controller`), `dataset-service`, `orthanc`
-   (including `orthanc-auth-service` and `orthanc-wrapper`), `dsws-operator`,
-   `jobman-service`, and `fem-client` (when deployed), using a CA SHA-256
-   annotation to trigger rolling restarts whenever `ca.crt` changes.
-5. Kubeapps asset sync trust: Patches `AppRepository` (`spec.syncJobPodTemplate`)
-   and its generated `CronJob` in `kubeapps` so Helm chart synchronization trusts
-   the private Root CA across controller reconciliations.
-6. Java `cacerts` trust (Guacamole): Injects an `initContainer` using `keytool`
-   on `guacamole-guacamole` (skipping `guacd`) to import `mininode-ca` into a
-   writable copy of the JVM `cacerts` keystore mounted at both Java 8 (`jre/`)
-   and Java 11+ paths.
-7. Asynchronous user-provisioning job templates: Waits for `dataset-service-backend`
-   to roll out, then patches `/var/on-event-jobs/*.yaml` on the `dataset-service`
-   PVC so spawned user creation/deletion `Job` pods mount `mininode-ca` when
-   calling Keycloak over HTTPS.
-
-Usage:
-    python3 post_install_tls.py
-    python3 post_install_tls.py --config config.private.yaml --mode minikube
+Used by `install.py` when `--private-tls` or `--private-tls-only` is passed:
+- Before `install(flavor)`: generates a persistent local Root CA (`certs.private/ca.crt`,
+  `certs.private/ca.key`) and wildcard leaf certificate (`certs.private/tls.crt`,
+  `certs.private/tls.key`), installs the Root CA into the host trust store, and
+  configures `/etc/hosts` on the host and Minikube VM.
+- After `install(flavor)`: configures `kube-apiserver` OIDC CA trust in Minikube,
+  consolidates CoreDNS `hosts` entries, strips `cert-manager` issuers and removes
+  stale Certificate/Order resources, writes wildcard Ingress TLS Secrets, and
+  injects the CA into workload trust stores (`kubeapps`, `dataset-service`,
+  `orthanc`, `dsws-operator`, `jobman-service`, `fem-client`, `guacamole`,
+  Dataset Service on-event `Job` templates, and Kubeapps `AppRepository`/sync jobs).
 """
 
-import argparse
 import base64
 import copy
 import hashlib
@@ -48,11 +20,16 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 import yaml
-from pre_install_tls import REPO_DIR, detect_minikube, ensure_pki, get_cluster_ip, load_config, run
+
+REPO_DIR = Path(__file__).resolve().parent
+CERTS_DIR = REPO_DIR / "certs.private"
+CA_SYSTEM_PATH = Path("/usr/local/share/ca-certificates/mininode-ca.crt")
+HOSTS_MARKER = "# mini-node-private-domain"
 
 # Deployments using OpenSSL, Go crypto/x509, Python ssl/requests/urllib3, or Node.js
 # that honor SSL_CERT_FILE, REQUESTS_CA_BUNDLE, and NODE_EXTRA_CA_CERTS.
@@ -92,6 +69,194 @@ SYSTEM_CA_BUNDLE_CANDIDATES = (
 )
 
 KUBECTL_PREFIX = ["kubectl"]
+
+
+def run(command_arguments: list[str], input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    """Execute a subprocess command with captured stdout/stderr."""
+    return subprocess.run(
+        command_arguments,
+        input=input_text,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=check,
+    )
+
+
+def is_minikube_environment(kubeapiserver_ip: str = "") -> bool:
+    """Return True if configuration or active tooling points to a Minikube cluster."""
+    normalized_ip = (kubeapiserver_ip or "").strip()
+    if normalized_ip.startswith("192.168.49."):
+        return True
+    kubectl_context_result = run(["kubectl", "config", "current-context"], check=False)
+    if kubectl_context_result.returncode == 0 and kubectl_context_result.stdout.strip() == "minikube":
+        return True
+    return run(["minikube", "status"], check=False).returncode == 0
+
+
+def warn_if_k8s_mode_on_minikube(kubeapiserver_ip: str = "") -> None:
+    """Warn if `--k8s` is active while a Minikube cluster appears to be in use."""
+    if is_minikube_environment(kubeapiserver_ip):
+        print(
+            "[WARN] --k8s was specified, but a Minikube cluster was detected. "
+            "Minikube-specific steps (Minikube /etc/hosts and kube-apiserver OIDC CA configuration) "
+            "will be skipped; omit `--k8s` if targeting Minikube.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def get_cluster_ip(kubeapiserver_ip: str, is_minikube: bool) -> str:
+    """Resolve the IP address where the Ingress controller accepts HTTPS traffic."""
+    if is_minikube:
+        command_result = run(["minikube", "ip"], check=False)
+        if command_result.returncode == 0 and command_result.stdout.strip():
+            return command_result.stdout.strip()
+    configured_ip = (kubeapiserver_ip or "").strip()
+    if configured_ip:
+        return configured_ip.split(":")[0]
+    return "127.0.0.1"
+
+
+def ca_certificate_has_required_extensions(ca_certificate_path: Path) -> bool:
+    """Return True if an existing Root CA includes CA:TRUE and keyCertSign extensions."""
+    command_result = run(["openssl", "x509", "-in", str(ca_certificate_path), "-noout", "-text"], check=False)
+    if command_result.returncode != 0:
+        return False
+    certificate_text = command_result.stdout
+    return "CA:TRUE" in certificate_text and "Certificate Sign" in certificate_text
+
+
+def leaf_certificate_matches_domain(tls_certificate_path: Path, domain: str) -> bool:
+    """Return True if an existing leaf certificate covers `domain` and `*.domain`."""
+    command_result = run(
+        ["openssl", "x509", "-in", str(tls_certificate_path), "-noout", "-ext", "subjectAltName"],
+        check=False,
+    )
+    if command_result.returncode != 0:
+        return False
+    subject_alt_name_text = command_result.stdout
+    return f"DNS:{domain}" in subject_alt_name_text and f"DNS:*.{domain}" in subject_alt_name_text
+
+
+def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path, Path]:
+    """Create or reuse a local Root CA and wildcard leaf certificate for `domain`.
+
+    Args:
+        domain: Base domain configured in `public_domain` (e.g., `mininode.internal`).
+        force_renew: If True, overwrite existing CA and leaf keypairs.
+
+    Returns:
+        Paths to the CA certificate, CA private key, TLS certificate, and TLS private key.
+    """
+    CERTS_DIR.mkdir(parents=True, exist_ok=True)
+    ca_private_key_path = CERTS_DIR / "ca.key"
+    ca_certificate_path = CERTS_DIR / "ca.crt"
+    tls_private_key_path = CERTS_DIR / "tls.key"
+    tls_certificate_path = CERTS_DIR / "tls.crt"
+
+    # 1. Generate a 10-year self-signed Root CA if missing, lacking strict CA extensions, or renewal is requested.
+    ca_missing_or_invalid = (
+        not ca_private_key_path.exists()
+        or not ca_certificate_path.exists()
+        or not ca_certificate_has_required_extensions(ca_certificate_path)
+    )
+    ca_regenerated = force_renew or ca_missing_or_invalid
+    if ca_regenerated:
+        print("[INFO] Generating private Root CA...", flush=True)
+        # openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -addext "subjectKeyIdentifier=hash" -subj "/CN=EUCAIM Mini-Node Private Root CA (mininode.internal)" -keyout certs.private/ca.key -out certs.private/ca.crt
+        run([
+            "openssl", "req", "-x509", "-new", "-nodes",
+            "-newkey", "rsa:4096", "-sha256", "-days", "3650",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
+            "-subj", f"/CN=EUCAIM Mini-Node Private Root CA ({domain})",
+            "-keyout", str(ca_private_key_path),
+            "-out", str(ca_certificate_path),
+        ])
+
+    # 2. Generate a leaf certificate signed by the Root CA with SANs for both
+    #    the apex domain and all first-level subdomains (auth.*, harbor.*, etc.).
+    leaf_missing_or_mismatched = (
+        not tls_private_key_path.exists()
+        or not tls_certificate_path.exists()
+        or not leaf_certificate_matches_domain(tls_certificate_path, domain)
+    )
+    if ca_regenerated or leaf_missing_or_mismatched:
+        print(f"[INFO] Generating TLS certificate for {domain}...", flush=True)
+        csr_path = CERTS_DIR / "tls.csr"
+        extensions_path = CERTS_DIR / "tls.ext"
+        extensions_path.write_text(
+            "authorityKeyIdentifier=keyid,issuer\n"
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\n"
+            "subjectAltName = @alt_names\n"
+            "[alt_names]\n"
+            f"DNS.1 = {domain}\n"
+            f"DNS.2 = *.{domain}\n",
+            encoding="utf-8",
+        )
+        # openssl req -new -nodes -newkey rsa:2048 -subj "/CN=mininode.internal" -keyout certs.private/tls.key -out certs.private/tls.csr    # replace mininode.internal with the configured domain
+        run([
+            "openssl", "req", "-new", "-nodes",
+            "-newkey", "rsa:2048",
+            "-subj", f"/CN={domain}",
+            "-keyout", str(tls_private_key_path),
+            "-out", str(csr_path),
+        ])
+        # openssl x509 -req -in certs.private/tls.csr -CA certs.private/ca.crt -CAkey certs.private/ca.key -CAcreateserial -out certs.private/tls.crt -days 825 -sha256 -extfile certs.private/tls.ext
+        run([
+            "openssl", "x509", "-req",
+            "-in", str(csr_path),
+            "-CA", str(ca_certificate_path),
+            "-CAkey", str(ca_private_key_path),
+            "-CAcreateserial",
+            "-out", str(tls_certificate_path),
+            "-days", "825",
+            "-sha256",
+            "-extfile", str(extensions_path),
+        ])
+        csr_path.unlink(missing_ok=True)
+        extensions_path.unlink(missing_ok=True)
+
+    return ca_certificate_path, ca_private_key_path, tls_certificate_path, tls_private_key_path
+
+
+def install_host_trust_store(ca_certificate_path: Path) -> None:
+    """Install the Root CA into the Ubuntu/Debian system CA trust bundle."""
+    print("[INFO] Installing Root CA in the host trust store (sudo may prompt)...", flush=True)
+    # sudo cp certs.private/ca.crt /usr/local/share/ca-certificates/mininode-ca.crt
+    run(["sudo", "cp", str(ca_certificate_path), str(CA_SYSTEM_PATH)])
+    # sudo update-ca-certificates
+    run(["sudo", "update-ca-certificates"])
+
+
+def update_host_etc_hosts(target_ip: str, domain: str) -> None:
+    """Idempotently map `domain` and its subdomains to `target_ip` in `/etc/hosts`."""
+    print(f"[INFO] Mapping {domain} to {target_ip} in host /etc/hosts (sudo may prompt)...", flush=True)
+    hosts_path = Path("/etc/hosts")
+    hosts_entry = f"{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}\n"
+    lines = [
+        line for line in hosts_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if HOSTS_MARKER not in line and f" {domain}" not in line
+    ]
+    lines.append(hosts_entry)
+    run(["sudo", "tee", "/etc/hosts"], input_text="".join(lines))
+
+
+def update_minikube_etc_hosts(target_ip: str, domain: str) -> None:
+    """Idempotently map `domain` and its subdomains inside the Minikube node's `/etc/hosts`."""
+    print(f"[INFO] Mapping {domain} to {target_ip} in Minikube /etc/hosts...", flush=True)
+    # Rewrite the mounted file contents in place; avoid sed -i's rename and avoid
+    # piping host stdin through minikube ssh (which can block at sudo/SSH).
+    remote_command = (
+        "sudo sh -c \"(grep -vF '# mini-node-private-domain' /etc/hosts "
+        f"| grep -vF ' {domain}' || true) > /tmp/mini-node-hosts && "
+        f"printf '%s\\n' '{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}' "
+        ">> /tmp/mini-node-hosts && cat /tmp/mini-node-hosts > /etc/hosts\""
+    )
+    run(["minikube", "ssh", remote_command])
 
 
 def configure_kubectl_prefix(is_minikube: bool) -> None:
@@ -417,6 +582,41 @@ def ensure_ca_configmap(namespace: str, ca_certificate_path: Path) -> None:
     run_kubectl(["apply", "-f", "-"], input_text=json.dumps(config_map_object), check=False)
 
 
+def inject_ca_into_pod_spec(pod_spec: dict) -> None:
+    """Mount `ca.crt` and `ca-bundle.crt` and configure CA env variables on a PodSpec in place."""
+    volumes = pod_spec.setdefault("volumes", [])
+    if not any(volume.get("name") == "mininode-ca" for volume in volumes):
+        volumes.append({"name": "mininode-ca", "configMap": {"name": "mininode-ca"}})
+    desired_mounts = (
+        {"name": "mininode-ca", "mountPath": CA_MOUNT_PATH, "subPath": "ca.crt"},
+        {"name": "mininode-ca", "mountPath": CA_BUNDLE_MOUNT_PATH, "subPath": "ca-bundle.crt"},
+    )
+    desired_environment_variables = {
+        "SSL_CERT_FILE": CA_BUNDLE_MOUNT_PATH,
+        "REQUESTS_CA_BUNDLE": CA_BUNDLE_MOUNT_PATH,
+        "NODE_EXTRA_CA_CERTS": CA_MOUNT_PATH,
+    }
+    for container in pod_spec.get("containers", []):
+        mounts = container.setdefault("volumeMounts", [])
+        for desired_mount in desired_mounts:
+            if not any(mount.get("mountPath") == desired_mount["mountPath"] for mount in mounts):
+                mounts.append(dict(desired_mount))
+        environment_variables = container.setdefault("env", [])
+        for environment_variable_name, environment_variable_value in desired_environment_variables.items():
+            existing_variable = next(
+                (item for item in environment_variables if item.get("name") == environment_variable_name),
+                None,
+            )
+            if existing_variable:
+                existing_variable["value"] = environment_variable_value
+            else:
+                environment_variables.append({
+                    "name": environment_variable_name,
+                    "value": environment_variable_value,
+                })
+        container["env"] = environment_variables
+
+
 def patch_deployment_env_ca(namespace: str, deployment_name: str, ca_sha256: str) -> bool:
     """Mount `mininode-ca` and set CA trust env variables on a Deployment; return True if updated."""
     command_result = run_kubectl(["get", "deployment", deployment_name, "-n", namespace, "-o", "json"], check=False)
@@ -622,7 +822,7 @@ def patch_dss_job_templates() -> None:
                     )
                 elif CA_BUNDLE_MOUNT_PATH not in updated:
                     updated = re.sub(
-                        rf"^([ \t]*)subPath:\s*ca\.crt\s*$",
+                        r"^([ \t]*)subPath:\s*ca\.crt\s*$",
                         lambda match: (
                             f"{match.group(0)}\n"
                             f"{match.group(1)[:-2]}- name: mininode-ca\n"
@@ -656,7 +856,7 @@ def patch_dss_job_templates() -> None:
                     )
                     if "NODE_EXTRA_CA_CERTS" not in updated:
                         updated = re.sub(
-                            rf"^([ \t]*)(- name: SSL_CERT_FILE\s*\n[ \t]*value: \S+)",
+                            r"^([ \t]*)(- name: SSL_CERT_FILE\s*\n[ \t]*value: \S+)",
                             lambda match: (
                                 f"{match.group(0)}\n"
                                 f"{match.group(1)}- name: NODE_EXTRA_CA_CERTS\n"
@@ -673,41 +873,6 @@ def patch_dss_job_templates() -> None:
                     copy_result = run_kubectl(["cp", str(local_path), f"dataset-service/{pod_name}:{remote_path}"], check=False)
                     if copy_result.returncode != 0:
                         print(f"[WARN] Failed to copy updated job template to {remote_path}", flush=True)
-
-
-def inject_ca_into_pod_spec(pod_spec: dict) -> None:
-    """Mount `ca.crt` and `ca-bundle.crt` and configure CA env variables on a PodSpec in place."""
-    volumes = pod_spec.setdefault("volumes", [])
-    if not any(volume.get("name") == "mininode-ca" for volume in volumes):
-        volumes.append({"name": "mininode-ca", "configMap": {"name": "mininode-ca"}})
-    desired_mounts = (
-        {"name": "mininode-ca", "mountPath": CA_MOUNT_PATH, "subPath": "ca.crt"},
-        {"name": "mininode-ca", "mountPath": CA_BUNDLE_MOUNT_PATH, "subPath": "ca-bundle.crt"},
-    )
-    desired_environment_variables = {
-        "SSL_CERT_FILE": CA_BUNDLE_MOUNT_PATH,
-        "REQUESTS_CA_BUNDLE": CA_BUNDLE_MOUNT_PATH,
-        "NODE_EXTRA_CA_CERTS": CA_MOUNT_PATH,
-    }
-    for container in pod_spec.get("containers", []):
-        mounts = container.setdefault("volumeMounts", [])
-        for desired_mount in desired_mounts:
-            if not any(mount.get("mountPath") == desired_mount["mountPath"] for mount in mounts):
-                mounts.append(dict(desired_mount))
-        environment_variables = container.setdefault("env", [])
-        for environment_variable_name, environment_variable_value in desired_environment_variables.items():
-            existing_variable = next(
-                (item for item in environment_variables if item.get("name") == environment_variable_name),
-                None,
-            )
-            if existing_variable:
-                existing_variable["value"] = environment_variable_value
-            else:
-                environment_variables.append({
-                    "name": environment_variable_name,
-                    "value": environment_variable_value,
-                })
-        container["env"] = environment_variables
 
 
 def patch_kubeapps_apprepository_templates(ca_certificate_path: Path, ca_sha256: str) -> list[str]:
@@ -782,44 +947,70 @@ def run_kubeapps_asset_sync(cronjob_names: list[str]) -> None:
             )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Configure cluster OIDC CA trust, Ingress TLS secrets, and workload trust stores."
-    )
-    parser.add_argument(
-        "--config",
-        default=str(REPO_DIR / "config.private.yaml"),
-        help="Path to the private configuration YAML file (default: config.private.yaml).",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=["minikube", "k8s"],
-        default=None,
-        help="Target deployment mode; auto-detected if omitted.",
-    )
-    parsed_arguments = parser.parse_args()
+def prepare_private_tls(
+    domain: str,
+    kubeapiserver_ip: str = "",
+    is_minikube: bool = True,
+    force_renew: bool = False,
+) -> Path:
+    """Create private PKI and configure host/Minikube trust and DNS before `install(flavor)`."""
+    normalized_domain = (domain or "").strip()
+    if not normalized_domain:
+        print("Error: `public_domain` is empty in configuration file.", file=sys.stderr)
+        sys.exit(1)
 
-    config_path = Path(parsed_arguments.config).resolve()
-    configuration = load_config(config_path)
-    domain = (configuration.get("public_domain") or "").strip()
-    is_minikube = detect_minikube(parsed_arguments.mode, configuration)
+    if not is_minikube:
+        warn_if_k8s_mode_on_minikube(kubeapiserver_ip)
+
+    cluster_ip = get_cluster_ip(kubeapiserver_ip, is_minikube)
+    print(f"[INFO] Preparing private TLS for {normalized_domain} at {cluster_ip}...", flush=True)
+
+    ca_certificate_path, _, _, _ = ensure_pki(normalized_domain, force_renew=force_renew)
+    install_host_trust_store(ca_certificate_path)
+    update_host_etc_hosts(cluster_ip, normalized_domain)
+    if is_minikube:
+        update_minikube_etc_hosts(cluster_ip, normalized_domain)
+
+    print(f"[OK] Prepared private PKI for '{normalized_domain}' ({cluster_ip}) in {CERTS_DIR}", flush=True)
+    return ca_certificate_path
+
+
+def configure_cluster_private_tls(
+    domain: str,
+    kubeapiserver_ip: str = "",
+    is_minikube: bool = True,
+    force_renew: bool = False,
+) -> Path:
+    """Configure OIDC CA, CoreDNS, Ingress TLS Secrets, and workload CA trust after `install(flavor)`."""
+    normalized_domain = (domain or "").strip()
+    if not normalized_domain:
+        print("Error: `public_domain` is empty in configuration file.", file=sys.stderr)
+        sys.exit(1)
+
+    if not is_minikube:
+        warn_if_k8s_mode_on_minikube(kubeapiserver_ip)
+
     configure_kubectl_prefix(is_minikube)
-    cluster_ip = get_cluster_ip(configuration, is_minikube)
+    cluster_ip = get_cluster_ip(kubeapiserver_ip, is_minikube)
 
-    ca_certificate_path, _, tls_certificate_path, tls_private_key_path = ensure_pki(domain)
+    ca_certificate_path, _, tls_certificate_path, tls_private_key_path = ensure_pki(
+        normalized_domain,
+        force_renew=force_renew,
+    )
     ca_sha256 = hashlib.sha256(ca_certificate_path.read_bytes()).hexdigest()
-    print(f"[INFO] Applying private TLS configuration for {domain}...", flush=True)
+    print(f"[INFO] Applying private TLS configuration for {normalized_domain}...", flush=True)
 
     if is_minikube:
         configure_minikube_apiserver_oidc_ca(ca_certificate_path, ca_sha256)
     else:
         print(
             f"[INFO] Production --k8s mode: copy {ca_certificate_path} to your control-plane nodes "
-            "and pass --oidc-ca-file=/etc/kubernetes/pki/oidc-ca.crt to kube-apiserver."
+            "and pass --oidc-ca-file=/etc/kubernetes/pki/oidc-ca.crt to kube-apiserver.",
+            flush=True,
         )
 
-    configure_coredns_hosts(cluster_ip, domain)
-    apply_tls_secrets_and_ingresses(tls_certificate_path, tls_private_key_path, domain)
+    configure_coredns_hosts(cluster_ip, normalized_domain)
+    apply_tls_secrets_and_ingresses(tls_certificate_path, tls_private_key_path, normalized_domain)
     updated_sync_cronjobs = patch_kubeapps_apprepository_templates(ca_certificate_path, ca_sha256)
 
     namespaces_to_wait = []
@@ -840,8 +1031,9 @@ def main() -> None:
     patch_dss_job_templates()
     run_kubeapps_asset_sync(updated_sync_cronjobs)
 
-    print(f"[OK] Configured cluster TLS and CA trust stores for '{domain}'")
-
-
-if __name__ == "__main__":
-    main()
+    print(f"[OK] Configured cluster TLS and CA trust stores for '{normalized_domain}'", flush=True)
+    print(
+        f"[INFO] Browser setup: import {ca_certificate_path} into your browser's Authorities store to avoid TLS warnings.",
+        flush=True,
+    )
+    return ca_certificate_path

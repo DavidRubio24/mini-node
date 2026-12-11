@@ -15,7 +15,7 @@ The installation script (`install.py`) automates the deployment of:
 - DSWS Operator (workspace management)
 - cert-manager (SSL certificate management)
 
-For deployments using private/internal domains (such as `mininode.internal`) where Let's Encrypt cannot issue public certificates, companion scripts (`pre_install_tls.py` and `post_install_tls.py`) automate local Root CA creation, wildcard certificate generation, DNS resolution, and cluster-wide CA trust store injection.
+For deployments using private/internal domains (such as `mininode.internal`) where Let's Encrypt cannot issue public certificates, pass `--private-tls` to `install.py` (implemented in `private_tls.py`) to automate local Root CA creation, wildcard certificate generation, DNS resolution, and cluster-wide CA trust store injection.
 
 ## Prerequisites
 
@@ -164,32 +164,22 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
    minikube start --mount --mount-string="/home/ubuntu/minikube-data:/var/hostpath-provisioner"
    ```
 
-3. *(Optional — Private / Internal Domains Only)* **Generate local PKI and DNS entries**
-   - Skip this step if `public_domain` is a publicly resolvable domain using Let's Encrypt.
-   - If `public_domain` is an internal domain (e.g., `mininode.internal`), run `pre_install_tls.py` before `install.py` to generate a local Root CA (`certs.private/ca.crt`), a wildcard leaf certificate (`*.<public_domain>`), trust the CA on the host, and configure `/etc/hosts` on both the host and Minikube VM:
-   ```bash
-   python3 pre_install_tls.py --config config.private.yaml --mode minikube
-   ```
-
-4. **Find the best flavour for your installation**
+3. **Find the best flavour for your installation**
    - `local`: Keycloak, Dataset-service, Orthanc, Postgres, Dsws, Kubeapps, Guacamole and Jobman-services.
    - `federated`: `local` + Federated-search and FTS.
    - `t2-install`: Keycloak, Dataset-service, Postgres and FTS.
    - `t3-install`: Keycloak, Dataset-service, Postgres, Dsws, Jobman-service and FTS.
 
-5. **Run the installation**
-   ```bash
-   python3 install.py <flavor>              # flavor: local | federated | t2-install | t3-install
-   # or explicitly:
-   python3 install.py <flavor> --release minikube
-   ```
-
-6. *(Optional — Private / Internal Domains Only)* **Configure cluster OIDC CA trust, Ingress TLS, and workload trust stores**
-   - If using a private/internal domain, run `post_install_tls.py` after `install.py` completes (and re-run it whenever you regenerate the CA with `pre_install_tls.py --force-renew` so workloads and `kube-apiserver` roll over to the new CA):
-   ```bash
-   python3 post_install_tls.py --config config.private.yaml --mode minikube
-   ```
-   - See [Private / Internal Domain TLS Setup](#private--internal-domain-tls-setup) below for details and browser Root CA import instructions.
+4. **Run the installation**
+   - Public domain (Let's Encrypt):
+     ```bash
+     python3 install.py <flavor>              # flavor: local | federated | t2-install | t3-install
+     ```
+   - Private / internal domain (such as `mininode.internal`):
+     ```bash
+     python3 install.py <flavor> --private-tls
+     ```
+   - See [Private / Internal Domain TLS Setup](#private--internal-domain-tls-setup) below for details, standalone CA re-application/renewal (`--private-tls-only`), and browser Root CA import instructions.
 
 ---
 
@@ -200,17 +190,16 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
      Ensure `kubectl` is configured for the target cluster: `kubectl cluster-info`
    - Ensure all required repositories have been downloaded *(see [Required Repositories](#required-repositories) above)*.
    - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*.
-   - *(Optional — Private / Internal Domains Only)* If `public_domain` is not publicly resolvable, run `python3 pre_install_tls.py --config config.private.yaml --mode k8s` first.
-   
-2. **Run the installation**
-   ```bash
-   python3 install.py <flavor> --k8s
-   ```
 
-3. *(Optional — Private / Internal Domains Only)* **Configure Ingress TLS and workload trust stores**
-   ```bash
-   python3 post_install_tls.py --config config.private.yaml --mode k8s
-   ```
+2. **Run the installation**
+   - Public domain (Let's Encrypt):
+     ```bash
+     python3 install.py <flavor> --k8s
+     ```
+   - Private / internal domain:
+     ```bash
+     python3 install.py <flavor> --k8s --private-tls
+     ```
 
    > **Manual steps for production clusters:**
    > - **OIDC kube-apiserver**: Configure OIDC flags on the API server (see installer output for details; if using a private CA, also pass `--oidc-ca-file=/etc/kubernetes/pki/oidc-ca.crt`)
@@ -222,19 +211,26 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 ## Private / Internal Domain TLS Setup
 
-By default, `install.py` relies on `cert-manager` and Let's Encrypt (`letsencrypt-prod`), which requires `public_domain` to be reachable from the public internet on ports `80` and `443`. When deploying on a private or air-gapped domain (such as `mininode.internal`), `pre_install_tls.py` and `post_install_tls.py` automate end-to-end TLS trust without modifying `install.py`:
+By default, `install.py` relies on `cert-manager` and Let's Encrypt (`letsencrypt-prod`), which requires `public_domain` to be reachable from the public internet on ports `80` and `443`. When deploying on a private or air-gapped domain (such as `mininode.internal`), passing `--private-tls` to `install.py` (backed by `private_tls.py`) automates end-to-end TLS trust without manual post-install patching:
 
-- **`pre_install_tls.py`** (run before `install.py`):
+- **Before deploying services (`prepare_private_tls`)**:
   - Generates a persistent 10-year Root CA (`certs.private/ca.crt`, `certs.private/ca.key`) with `basicConstraints=CA:TRUE` and `keyUsage=keyCertSign,cRLSign` (required by Python 3.13+ strict X.509 verification in services like `orthanc-auth-service`), plus a wildcard leaf certificate (`certs.private/tls.crt`, `certs.private/tls.key`) with SANs for `<public_domain>` and `*.<public_domain>`.
   - Installs the Root CA into `/usr/local/share/ca-certificates/` on the host and adds `<public_domain>`, `auth.<public_domain>`, and `harbor.<public_domain>` to `/etc/hosts` on the host and Minikube VM (rewriting `/etc/hosts` in place inside Minikube to avoid `sed -i` device-busy errors).
-- **`post_install_tls.py`** (run after `install.py`):
+- **After deploying services (`configure_cluster_private_tls`)**:
   - Copies `ca.crt` into Minikube and configures `--oidc-ca-file=/var/lib/minikube/certs/oidc-ca.crt` (or `AuthenticationConfiguration` `certificateAuthority` when `--authentication-config` is used) on `kube-apiserver` so Kubernetes validates Keycloak OIDC tokens (required by Kubeapps).
   - Consolidates CoreDNS `hosts` entries into a single `hosts` block so in-cluster pods resolve `<public_domain>` and its subdomains directly to the Ingress IP while preserving existing entries such as `host.minikube.internal`.
   - Strips `cert-manager.io/cluster-issuer` annotations, removes stale cert-manager `Certificate`/`Order` objects for those secrets, and populates all Ingress TLS secrets across namespaces with the local wildcard certificate.
-  - Mounts the `mininode-ca` ConfigMap and sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS` on `kubeapps` (including `kubeapps-internal-kubeappsapis` and `kubeapps-internal-apprepository-controller`), `dataset-service`, `orthanc` (including `orthanc-auth-service` and `orthanc-wrapper`), `dsws-operator`, `jobman-service`, and `fem-client` (when deployed), using a CA SHA-256 annotation to trigger rolling restarts whenever the CA changes.
+  - Mounts the `mininode-ca` ConfigMap and sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` (using a combined public + private CA bundle `ca-bundle.crt`), and `NODE_EXTRA_CA_CERTS` (`ca.crt`) on `kubeapps` (including `kubeapps-internal-kubeappsapis` and `kubeapps-internal-apprepository-controller`), `dataset-service`, `orthanc` (including `orthanc-auth-service` and `orthanc-wrapper`), `dsws-operator`, `jobman-service`, and `fem-client` (when deployed), using a CA SHA-256 annotation to trigger rolling restarts whenever the CA changes.
   - Patches Kubeapps `AppRepository` (`spec.syncJobPodTemplate`) and its asset-sync `CronJob` so chart repository synchronization trusts the private CA across controller reconciliations.
   - Injects an `initContainer` into `guacamole-guacamole` (skipping `guacd`) to import `ca.crt` into Java's `cacerts` truststore via `keytool` and mounts it at both Java 8 (`jre/lib/security/cacerts`) and Java 11+ (`lib/security/cacerts`) paths.
   - Waits for `dataset-service-backend` to roll out, then patches `/var/on-event-jobs/*.yaml` job templates on the `dataset-service` PVC so asynchronous user-provisioning jobs trust Keycloak when configuring API tokens.
+- **Re-applying trust or renewing the CA without reinstalling**:
+  ```bash
+  python3 install.py --private-tls-only
+  # or regenerate the Root CA and roll out the new trust across the cluster:
+  python3 install.py --private-tls-only --force-renew-tls
+  ```
+  Add `--k8s` when targeting a production Kubernetes cluster instead of Minikube.
 
 ### Client Browser Setup (Private CA)
 
