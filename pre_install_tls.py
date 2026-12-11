@@ -80,6 +80,27 @@ def get_cluster_ip(configuration: dict, is_minikube: bool) -> str:
     return "127.0.0.1"
 
 
+def ca_certificate_has_required_extensions(ca_certificate_path: Path) -> bool:
+    """Return True if an existing Root CA includes CA:TRUE and keyCertSign extensions."""
+    command_result = run(["openssl", "x509", "-in", str(ca_certificate_path), "-noout", "-text"], check=False)
+    if command_result.returncode != 0:
+        return False
+    certificate_text = command_result.stdout
+    return "CA:TRUE" in certificate_text and "Certificate Sign" in certificate_text
+
+
+def leaf_certificate_matches_domain(tls_certificate_path: Path, domain: str) -> bool:
+    """Return True if an existing leaf certificate covers `domain` and `*.domain`."""
+    command_result = run(
+        ["openssl", "x509", "-in", str(tls_certificate_path), "-noout", "-ext", "subjectAltName"],
+        check=False,
+    )
+    if command_result.returncode != 0:
+        return False
+    subject_alt_name_text = command_result.stdout
+    return f"DNS:{domain}" in subject_alt_name_text and f"DNS:*.{domain}" in subject_alt_name_text
+
+
 def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path, Path]:
     """Create or reuse a local Root CA and wildcard leaf certificate for `domain`.
 
@@ -96,13 +117,22 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
     tls_private_key_path = CERTS_DIR / "tls.key"
     tls_certificate_path = CERTS_DIR / "tls.crt"
 
-    # 1. Generate a 10-year self-signed Root CA if missing or renewal is requested.
-    if force_renew or not ca_private_key_path.exists() or not ca_certificate_path.exists():
+    # 1. Generate a 10-year self-signed Root CA if missing, lacking strict CA extensions, or renewal is requested.
+    ca_missing_or_invalid = (
+        not ca_private_key_path.exists()
+        or not ca_certificate_path.exists()
+        or not ca_certificate_has_required_extensions(ca_certificate_path)
+    )
+    ca_regenerated = force_renew or ca_missing_or_invalid
+    if ca_regenerated:
         print("[INFO] Generating private Root CA...", flush=True)
-        # openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 -subj "/CN=EUCAIM Mini-Node Private Root CA (mininode.internal)" -keyout certs.private/ca.key -out certs.private/ca.crt
+        # openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -addext "subjectKeyIdentifier=hash" -subj "/CN=EUCAIM Mini-Node Private Root CA (mininode.internal)" -keyout certs.private/ca.key -out certs.private/ca.crt
         run([
             "openssl", "req", "-x509", "-new", "-nodes",
             "-newkey", "rsa:4096", "-sha256", "-days", "3650",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
             "-subj", f"/CN=EUCAIM Mini-Node Private Root CA ({domain})",
             "-keyout", str(ca_private_key_path),
             "-out", str(ca_certificate_path),
@@ -110,11 +140,16 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
 
     # 2. Generate a leaf certificate signed by the Root CA with SANs for both
     #    the apex domain and all first-level subdomains (auth.*, harbor.*, etc.).
-    if force_renew or not tls_private_key_path.exists() or not tls_certificate_path.exists():
+    leaf_missing_or_mismatched = (
+        not tls_private_key_path.exists()
+        or not tls_certificate_path.exists()
+        or not leaf_certificate_matches_domain(tls_certificate_path, domain)
+    )
+    if ca_regenerated or leaf_missing_or_mismatched:
         print(f"[INFO] Generating TLS certificate for {domain}...", flush=True)
         csr_path = CERTS_DIR / "tls.csr"
-        ext_path = CERTS_DIR / "tls.ext"
-        ext_path.write_text(
+        extensions_path = CERTS_DIR / "tls.ext"
+        extensions_path.write_text(
             "authorityKeyIdentifier=keyid,issuer\n"
             "basicConstraints=CA:FALSE\n"
             "keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\n"
@@ -142,10 +177,10 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
             "-out", str(tls_certificate_path),
             "-days", "825",
             "-sha256",
-            "-extfile", str(ext_path),
+            "-extfile", str(extensions_path),
         ])
         csr_path.unlink(missing_ok=True)
-        ext_path.unlink(missing_ok=True)
+        extensions_path.unlink(missing_ok=True)
 
     return ca_certificate_path, ca_private_key_path, tls_certificate_path, tls_private_key_path
 
@@ -178,8 +213,8 @@ def update_minikube_etc_hosts(target_ip: str, domain: str) -> None:
     # Rewrite the mounted file contents in place; avoid sed -i's rename and avoid
     # piping host stdin through minikube ssh (which can block at sudo/SSH).
     remote_command = (
-        "sudo sh -c \"grep -vF '# mini-node-private-domain' /etc/hosts "
-        f"| grep -vF ' {domain}' > /tmp/mini-node-hosts && "
+        "sudo sh -c \"(grep -vF '# mini-node-private-domain' /etc/hosts "
+        f"| grep -vF ' {domain}' || true) > /tmp/mini-node-hosts && "
         f"printf '%s\\n' '{target_ip} {domain} auth.{domain} harbor.{domain} {HOSTS_MARKER}' "
         ">> /tmp/mini-node-hosts && cat /tmp/mini-node-hosts > /etc/hosts\""
     )
