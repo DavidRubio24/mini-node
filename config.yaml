@@ -77,7 +77,7 @@ orthanc:
 letsencrypt:
   email: "admin@i3m.upv.es"
   use_staging: false
-  
+
 guacamole:
   hostname: "postgresql"
   port: "5432"
