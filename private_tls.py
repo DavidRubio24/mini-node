@@ -1,16 +1,58 @@
 """Private/internal domain PKI, DNS, and cluster CA trust helpers for mini-node.
 
-Used by `install.py` when `--private-tls` or `--private-tls-only` is passed:
-- Before `install(flavor)`: generates a persistent local Root CA (`certs.private/ca.crt`,
-  `certs.private/ca.key`) and wildcard leaf certificate (`certs.private/tls.crt`,
-  `certs.private/tls.key`), installs the Root CA into the host trust store, and
-  configures `/etc/hosts` on the host and Minikube VM.
-- After `install(flavor)`: configures `kube-apiserver` OIDC CA trust in Minikube,
-  consolidates CoreDNS `hosts` entries, strips `cert-manager` issuers and removes
-  stale Certificate/Order resources, writes wildcard Ingress TLS Secrets, and
-  injects the CA into workload trust stores (`kubeapps`, `dataset-service`,
-  `orthanc`, `dsws-operator`, `jobman-service`, `fem-client`, `guacamole`,
-  Dataset Service on-event `Job` templates, and Kubeapps `AppRepository`/sync jobs).
+When `public_domain` is not publicly resolvable (e.g. `mininode.internal`),
+Let's Encrypt / cert-manager HTTP-01 validation cannot succeed. When
+`--private-tls` or `--private-tls-only` is passed to `install.py`, this module
+automates end-to-end TLS trust without modifying `install(flavor)`:
+
+- Before `install(flavor)` (`prepare_private_tls`):
+  1. Generates a persistent 10-year Root CA (`certs.private/ca.crt`,
+     `certs.private/ca.key`) with `basicConstraints=CA:TRUE` and
+     `keyUsage=keyCertSign,cRLSign` (required by Python 3.13+ strict X.509
+     verification in services such as `orthanc-auth-service`), plus a wildcard
+     leaf certificate (`certs.private/tls.crt`, `certs.private/tls.key`) with
+     SANs covering `<public_domain>` and `*.<public_domain>`.
+  2. Installs the Root CA into `/usr/local/share/ca-certificates/mininode-ca.crt`
+     on the host (`update-ca-certificates`) so host tools (`curl`, `python3`,
+     `kubectl`, `helm`) trust the domain during setup.
+  3. Idempotently maps `<public_domain>`, `auth.<public_domain>`, and
+     `harbor.<public_domain>` in `/etc/hosts` on the host and inside the
+     Minikube VM (rewriting `/etc/hosts` in place inside Minikube to avoid
+     `sed -i` device-busy errors on bind-mounted `/etc/hosts`).
+
+- After `install(flavor)` (`configure_cluster_private_tls`):
+  1. Minikube `kube-apiserver` OIDC CA trust: copies `ca.crt` to
+     `/var/lib/minikube/certs/oidc-ca.crt` and sets `--oidc-ca-file` (or updates
+     `AuthenticationConfiguration` `certificateAuthority` when
+     `--authentication-config` is used) so Kubernetes validates Keycloak OIDC
+     tokens (required by Kubeapps).
+  2. CoreDNS internal resolution: consolidates CoreDNS `hosts` entries into a
+     single `hosts` block (preserving existing entries such as
+     `host.minikube.internal`) so pods resolve `<public_domain>` and its
+     subdomains to the cluster Ingress IP.
+  3. Ingress TLS & cert-manager cleanup: strips `cert-manager.io/cluster-issuer`
+     annotations from Ingress resources, removes stale `Certificate`,
+     `CertificateRequest`, `Order`, and `Challenge` objects, and populates all
+     Ingress TLS Secrets across namespaces with the local wildcard certificate.
+  4. Workload CA trust (`ENV_CA_WORKLOADS`): creates `ConfigMap/mininode-ca`
+     storing both `ca-bundle.crt` (host public CA bundle + `ca.crt`, mounted for
+     `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`) and `ca.crt` (mounted for
+     `NODE_EXTRA_CA_CERTS`) on `kubeapps` (`kubeapps`,
+     `kubeapps-internal-kubeops`, `kubeapps-internal-kubeappsapis`,
+     `kubeapps-internal-apprepository-controller`), `dataset-service`, `orthanc`
+     (`orthanc`, `orthanc-wrapper`, `orthanc-auth-service`), `dsws-operator`,
+     `jobman-service`, and `fem-client`, using the `mini-node.io/ca-sha256`
+     annotation to trigger rolling restarts whenever the CA changes.
+  5. Kubeapps asset sync: patches `AppRepository` (`spec.syncJobPodTemplate`)
+     and its sync `CronJob` before controller rollout, then prunes failed sync
+     jobs and triggers a clean sync.
+  6. Guacamole Java `cacerts`: injects an `initContainer` (`keytool`) into
+     `guacamole-guacamole` (skipping `guacd`) and mounts the updated keystore at
+     both Java 8 (`jre/lib/security/cacerts`) and Java 11+ (`lib/security/cacerts`).
+  7. Dataset Service job templates: waits for `dataset-service-backend` to roll
+     out and patches `/var/on-event-jobs/*.yaml` and
+     `/var/on-event-jobs/k8s-templates/*.yaml` on the PVC so asynchronous
+     user-provisioning `Job` pods trust Keycloak over HTTPS.
 """
 
 import base64

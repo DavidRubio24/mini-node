@@ -211,32 +211,26 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 ## Private / Internal Domain TLS Setup
 
-By default, `install.py` relies on `cert-manager` and Let's Encrypt (`letsencrypt-prod`), which requires `public_domain` to be reachable from the public internet on ports `80` and `443`. When deploying on a private or air-gapped domain (such as `mininode.internal`), passing `--private-tls` to `install.py` (backed by `private_tls.py`) automates end-to-end TLS trust without manual post-install patching:
+When deploying on a private or air-gapped domain (such as `mininode.internal`) where Let's Encrypt cannot issue public certificates, pass `--private-tls` to `install.py` to generate a local Root CA (`certs.private/ca.crt`) and wildcard TLS certificate and automatically configure cluster-wide DNS and CA trust (see [private_tls.py](private_tls.py) for implementation details).
 
-- **Before deploying services (`prepare_private_tls`)**:
-  - Generates a persistent 10-year Root CA (`certs.private/ca.crt`, `certs.private/ca.key`) with `basicConstraints=CA:TRUE` and `keyUsage=keyCertSign,cRLSign` (required by Python 3.13+ strict X.509 verification in services like `orthanc-auth-service`), plus a wildcard leaf certificate (`certs.private/tls.crt`, `certs.private/tls.key`) with SANs for `<public_domain>` and `*.<public_domain>`.
-  - Installs the Root CA into `/usr/local/share/ca-certificates/` on the host and adds `<public_domain>`, `auth.<public_domain>`, and `harbor.<public_domain>` to `/etc/hosts` on the host and Minikube VM (rewriting `/etc/hosts` in place inside Minikube to avoid `sed -i` device-busy errors).
-- **After deploying services (`configure_cluster_private_tls`)**:
-  - Copies `ca.crt` into Minikube and configures `--oidc-ca-file=/var/lib/minikube/certs/oidc-ca.crt` (or `AuthenticationConfiguration` `certificateAuthority` when `--authentication-config` is used) on `kube-apiserver` so Kubernetes validates Keycloak OIDC tokens (required by Kubeapps).
-  - Consolidates CoreDNS `hosts` entries into a single `hosts` block so in-cluster pods resolve `<public_domain>` and its subdomains directly to the Ingress IP while preserving existing entries such as `host.minikube.internal`.
-  - Strips `cert-manager.io/cluster-issuer` annotations, removes stale cert-manager `Certificate`/`Order` objects for those secrets, and populates all Ingress TLS secrets across namespaces with the local wildcard certificate.
-  - Mounts the `mininode-ca` ConfigMap and sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` (using a combined public + private CA bundle `ca-bundle.crt`), and `NODE_EXTRA_CA_CERTS` (`ca.crt`) on `kubeapps` (including `kubeapps-internal-kubeappsapis` and `kubeapps-internal-apprepository-controller`), `dataset-service`, `orthanc` (including `orthanc-auth-service` and `orthanc-wrapper`), `dsws-operator`, `jobman-service`, and `fem-client` (when deployed), using a CA SHA-256 annotation to trigger rolling restarts whenever the CA changes.
-  - Patches Kubeapps `AppRepository` (`spec.syncJobPodTemplate`) and its asset-sync `CronJob` so chart repository synchronization trusts the private CA across controller reconciliations.
-  - Injects an `initContainer` into `guacamole-guacamole` (skipping `guacd`) to import `ca.crt` into Java's `cacerts` truststore via `keytool` and mounts it at both Java 8 (`jre/lib/security/cacerts`) and Java 11+ (`lib/security/cacerts`) paths.
-  - Waits for `dataset-service-backend` to roll out, then patches `/var/on-event-jobs/*.yaml` job templates on the `dataset-service` PVC so asynchronous user-provisioning jobs trust Keycloak when configuring API tokens.
-- **Re-applying trust or renewing the CA without reinstalling**:
-  ```bash
-  python3 install.py --private-tls-only
-  # or regenerate the Root CA and roll out the new trust across the cluster:
-  python3 install.py --private-tls-only --force-renew-tls
-  ```
-  Add `--k8s` when targeting a production Kubernetes cluster instead of Minikube.
+To re-apply TLS configuration or rotate the Root CA on an existing deployment without reinstalling services:
+```bash
+python3 install.py --private-tls-only
+# or regenerate certs.private/ca.crt and roll out the new CA across workloads:
+python3 install.py --private-tls-only --force-renew-tls
+```
+Add `--k8s` when targeting a production Kubernetes cluster instead of Minikube.
 
 ### Client Browser Setup (Private CA)
 
-To access `https://<public_domain>` from your browser without TLS warnings, import `certs.private/ca.crt` into your browser's **Authorities** certificate store:
+To access `https://<public_domain>` from your browser without TLS warnings, import `certs.private/ca.crt` as a trusted Certificate Authority:
 - **Chrome / Chromium**: Open *Settings → Privacy and security → Security → Manage certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this certificate for identifying websites**.
 - **Firefox**: Open *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this CA to identify websites**.
+- **Microsoft Edge**:
+  - *Windows / macOS*: Import `certs.private/ca.crt` into the OS trusted root store (Windows: double-click `ca.crt` → *Install Certificate → Local Machine / Current User → Trusted Root Certification Authorities*; macOS: import into Keychain Access as described under Safari).
+  - *Linux*: Open *Settings → Privacy, search, and services → Security → Manage certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this certificate for identifying websites**.
+- **Opera**: Open *Settings → Privacy & security → Security → Manage certificates* (or on Windows/macOS install into the OS trusted root store via the button there), select **Authorities → Import**, choose `certs.private/ca.crt`, and enable **Trust this certificate for identifying websites**.
+- **Safari (macOS)**: Double-click `certs.private/ca.crt` (or open *Keychain Access*, select the **login** or **System** keychain, and drag `certs.private/ca.crt` in), double-click the imported certificate, expand **Trust**, and set **When using this certificate** to **Always Trust**.
 
 
 ## Security Notes
