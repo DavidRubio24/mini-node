@@ -27,7 +27,7 @@ use_gateway_api: false
 
 tracer:
   url: ""
-  
+
 keycloak:
   admin_username: "admin"
     # The name of the admin user
