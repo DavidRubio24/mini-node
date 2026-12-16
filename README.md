@@ -188,8 +188,8 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 > `--k8s` deploys onto an **already-running** Kubernetes cluster (it does not install Kubernetes itself). `kubectl cluster-info` must already succeed before running `install.py --k8s`.
 
 1. **Prepare the environment**
-   - Ensure all required software has been installed *(see [Required Software](#required-software) above)*.
-     Ensure `kubectl` is configured and connected to your target cluster: `kubectl cluster-info`
+   - Ensure all required software has been installed *(see [Required Software](#required-software) above)*, including `npm` (used for the Orthanc wrapper) and an NGINX Ingress Controller installed in the cluster.
+   - Ensure `kubectl` is configured and connected to your target cluster: `kubectl cluster-info`
    - Ensure all required repositories have been downloaded *(see [Required Repositories](#required-repositories) above)*.
    - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*:
      - `kubeapiserver_ip`: replace the Minikube default (`192.168.49.2:8443`) with your Kubernetes API server endpoint.
@@ -206,12 +206,49 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
      python3 install.py <flavor> --k8s --private-tls
      ```
 
-   > **Manual steps for production clusters:**
-   > - **OIDC kube-apiserver**: Configure OIDC flags on the API server (see installer output for details; if using a private CA, also pass `--oidc-ca-file=/etc/kubernetes/pki/oidc-ca.crt`)
-   > - **Orthanc wrapper**: The installer extracts files and runs `npm install` locally
-   >   using `{host_path}/orthanc/orthanc-wrapper/`. Ensure `npm` is available on the machine.
-   > - **Bindfs mounts**: Set up manually on cluster nodes if datalake symlink resolution is needed
-   > - **Ingress**: Ensure an ingress controller (nginx) is installed in the cluster
+3. **Complete manual cluster steps (once per cluster)**
+   `install.py --k8s` prints these remaining steps at the end of the installation output:
+
+   - **OIDC on `kube-apiserver` (required for Kubeapps login)**
+     *(Dataset Explorer, Keycloak, Orthanc, and Guacamole work without this step, and it only needs to be done once per cluster.)*
+     Configure your API server with these OIDC flags (replace `<public_domain>` with your `public_domain`, and include `--oidc-ca-file` when using `--private-tls`):
+     - `--oidc-issuer-url=https://<public_domain>/auth/realms/EUCAIM-NODE`
+     - `--oidc-client-id=kubernetes`
+     - `--oidc-username-claim=preferred_username`
+     - `--oidc-username-prefix=oidc:`
+     - `--oidc-groups-claim=groups`
+     - `--oidc-groups-prefix=oidc:`
+     - *(Private TLS only)* `--oidc-ca-file=/etc/rancher/k3s/oidc-ca.crt` (or `/etc/kubernetes/pki/oidc-ca.crt` on `kubeadm`) after copying `certs.private/ca.crt` to the control-plane node(s).
+
+     How to apply by distribution:
+     - **k3s**: Copy `certs.private/ca.crt` to `/etc/rancher/k3s/oidc-ca.crt` (if using `--private-tls`), add `kube-apiserver-arg:` entries in `/etc/rancher/k3s/config.yaml`, and restart k3s:
+       ```yaml
+       # /etc/rancher/k3s/config.yaml
+       kube-apiserver-arg:
+         - "oidc-issuer-url=https://<public_domain>/auth/realms/EUCAIM-NODE"
+         - "oidc-client-id=kubernetes"
+         - "oidc-ca-file=/etc/rancher/k3s/oidc-ca.crt"
+         - "oidc-username-claim=preferred_username"
+         - "oidc-username-prefix=oidc:"
+         - "oidc-groups-claim=groups"
+         - "oidc-groups-prefix=oidc:"
+       ```
+       ```bash
+       sudo systemctl restart k3s
+       ```
+     - **kubeadm**: Add those `--oidc-*` flags to `/etc/kubernetes/manifests/kube-apiserver.yaml`.
+     - **Managed Kubernetes**: Configure OIDC via your cloud provider's cluster settings.
+
+   - **`bindfs` mounts on cluster nodes (for desktop/jobman datalake and dataset access)**
+     *(Needed on each node running user desktops or `jobman` workloads so Orthanc symlinks resolve read-only.)*
+     ```bash
+     sudo apt-get install -y bindfs
+     sudo mkdir -p /var/lib/orthanc /mnt/datalake /mnt/datasets
+     sudo bindfs <host_path>/orthanc/orthanc-storage /var/lib/orthanc -o nouser,ro,resolve-symlinks,perms=o+rD
+     sudo bindfs <host_path>/orthanc/orthanc-storage/storage_link /mnt/datalake -o ro,resolve-symlinks,perms=o+rD,dev,suid
+     sudo bindfs <host_path>/dataset-service/datasets /mnt/datasets -o nouser,ro,resolve-symlinks,perms=o+rD
+     ```
+     Persist these mounts in `/etc/fstab` if you want them to survive node reboots.
 
 
 ## Private / Internal Domain TLS Setup

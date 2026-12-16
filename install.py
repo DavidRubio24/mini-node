@@ -3008,22 +3008,30 @@ def install_dsws_operator(CONFIG, auth_client_secrets: Auth_client_secrets, guac
             data['operatorConfiguration']['k8s'] = {}
 
         k8s_cfg = data['operatorConfiguration']['k8s']
-        if USE_MINIKUBE:
+        _cluster_nodes = cmd_output(
+            f"{KUBECTL} get nodes -o jsonpath='{{.items[*].metadata.name}}' 2>/dev/null"
+        ).strip().strip("'").split()
+        if USE_MINIKUBE or len(_cluster_nodes) <= 1:
             k8s_cfg['node_selection'] = False
-            print(" Disabled node_selection in k8s configuration (Minikube)")
+            reason = "Minikube" if USE_MINIKUBE else "single-node cluster"
+            print(f" Disabled node_selection in k8s configuration ({reason})")
         else:
-            print(" Leaving node_selection unchanged for cluster deployment")
+            print(" Leaving node_selection unchanged for multi-node cluster deployment")
 
-        # Only change the volume paths requested for real K8s deployments.
+        # Update volume paths based on NFS server or configured host_path.
         if 'volumes' not in k8s_cfg:
             k8s_cfg['volumes'] = {}
         volumes = k8s_cfg['volumes']
 
         if not USE_MINIKUBE:
-            volumes['datasets_path'] = '/pv/dataset-service/datasets'
-            volumes['persistent_homes_path'] = '/pv/data/homes/users'
-            volumes['persistent_shared_folder_path'] = '/pv/data/homes/shared-folder'
-            print(" Updated DSWS volume paths for cluster deployment")
+            _nfs_srv, _nfs_base = _nfs_server_base()
+            _vol_base = (
+                _nfs_base if (_nfs_srv and _nfs_base) else str(getattr(CONFIG, 'host_path', '') or '/pv')
+            ).rstrip('/')
+            volumes['datasets_path'] = f"{_vol_base}/dataset-service/datasets"
+            volumes['persistent_homes_path'] = f"{_vol_base}/data/homes/users"
+            volumes['persistent_shared_folder_path'] = f"{_vol_base}/data/homes/shared-folder"
+            print(f" Updated DSWS volume paths for cluster deployment (base: {_vol_base})")
 
         volumes['datalake_path'] = ""
         print(" Disabled DSWS datalake_path mount (k8s.volumes.datalake_path='')")
@@ -3043,6 +3051,9 @@ def install_dsws_operator(CONFIG, auth_client_secrets: Auth_client_secrets, guac
         print(f"\n Checking if DSWS Operator is already installed...")
         cmd(f"helm upgrade --install dsws-operator chaimeleon-services/chaimeleon-operator "
             f"--version 1.3.2 --namespace dsws-operator -f {values_file}")
+        # Always restart so Kopf re-registers dsws.webhook (even if earlier steps deleted webhooks)
+        cmd(f"{KUBECTL} rollout restart deployment/dsws-operator-chaimeleon-operator -n dsws-operator", exit_on_error=False)
+        cmd(f"{KUBECTL} rollout status deployment/dsws-operator-chaimeleon-operator -n dsws-operator --timeout=180s", exit_on_error=False)
         print(f" DSWS Operator installed/upgraded successfully")
 
     finally:
@@ -3051,18 +3062,7 @@ def install_dsws_operator(CONFIG, auth_client_secrets: Auth_client_secrets, guac
 def configure_kube_apiserver_oidc(CONFIG):
     '''Configure kube-apiserver with OIDC authentication for Kubeapps'''
     if not USE_MINIKUBE:
-        print(f"\n{'='*80}")
-        print(" KUBE-APISERVER OIDC CONFIGURATION (SKIPPED)")
-        print(f"{'='*80}")
-        print("  >> ADMIN: Configure OIDC manually on your cluster:")
-        print(f"      1. Add --oidc-issuer-url=https://{CONFIG.public_domain}/auth/realms/EUCAIM-NODE")
-        print(f"      2. Add --oidc-client-id=kubernetes")
-        print(f"      3. Add --oidc-username-claim=preferred_username")
-        print(f"      4. Add --oidc-username-prefix='oidc:'")
-        print(f"      5. Add --oidc-groups-claim=groups")
-        print(f"      6. Add --oidc-groups-prefix='oidc:'")
-        print(f"    For kubeadm: edit /etc/kubernetes/manifests/kube-apiserver.yaml")
-        print(f"    For managed K8s: use cloud provider's OIDC configuration API")
+        print(" SKIP - kube-apiserver OIDC configuration (K8s mode; see summary at end of installation)")
         return True
 
     print(f"\n{'='*80}")
@@ -5633,11 +5633,7 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
             ]:
                 cmd(f"sudo mkdir -p {shlex.quote(d)}", exit_on_error=False)
 
-            print(" SKIP bindfs auto-mount (K8s mode)")
-            print("  >> ADMIN: run these on EACH cluster node and persist in /etc/fstab:")
-            print(f"      bindfs {hp}/orthanc/orthanc-storage /var/lib/orthanc -o nouser,ro,resolve-symlinks,perms=o+rD")
-            print(f"      bindfs {datalake_src} /mnt/datalake -o ro,resolve-symlinks,perms=o+rD,dev,suid")
-            print(f"      bindfs {datasets_src} /mnt/datasets -o nouser,ro,resolve-symlinks,perms=o+rD")
+            print(" SKIP bindfs auto-mount (K8s mode; see summary at end of installation)")
 
         print(f" Orthanc installation completed")
         print(f" Access Orthanc at: https://{CONFIG.public_domain}/orthanc (or configured subdomain)")
@@ -6106,6 +6102,59 @@ def install(flavor):
         except Exception:
             pass
 
+def print_k8s_post_install_instructions(config, flavor: str, private_tls_enabled: bool = False, ca_cert_path=None) -> None:
+    """Print consolidated remaining manual cluster steps at the end of a `--k8s` install."""
+    if USE_MINIKUBE or config is None:
+        return
+
+    domain = (getattr(config, "public_domain", "") or "").strip() or "<public_domain>"
+    hp = str(getattr(config, "host_path", "") or "").strip().rstrip("/") or "<host_path>"
+    ca_path = str(ca_cert_path) if ca_cert_path else os.path.join(SCRIPT_DIR, "certs.private", "ca.crt")
+
+    print(f"\n{'='*80}")
+    print(" REMAINING MANUAL STEPS FOR --k8s CLUSTERS (run once per cluster)")
+    print(f"{'='*80}\n")
+
+    print("A. Configure OIDC on kube-apiserver (required for Kubeapps login):")
+    print("   Add these flags to your API server:")
+    print(f"     --oidc-issuer-url=https://{domain}/auth/realms/EUCAIM-NODE")
+    print("     --oidc-client-id=kubernetes")
+    print("     --oidc-username-claim=preferred_username")
+    print("     --oidc-username-prefix=oidc:")
+    print("     --oidc-groups-claim=groups")
+    print("     --oidc-groups-prefix=oidc:")
+    if private_tls_enabled:
+        print(f"     --oidc-ca-file=/etc/rancher/k3s/oidc-ca.crt  (or /etc/kubernetes/pki/oidc-ca.crt on kubeadm)")
+        print(f"   Copy the private CA from {ca_path} to each control-plane node first.")
+    print("   How to apply depending on your cluster:")
+    print("     - k3s: add those flags under 'kube-apiserver-arg:' in /etc/rancher/k3s/config.yaml, then run: sudo systemctl restart k3s")
+    print("     - kubeadm: add them to /etc/kubernetes/manifests/kube-apiserver.yaml")
+    print("     - Managed Kubernetes: configure OIDC in your cloud provider settings\n")
+
+    if flavor in ("local", "federated"):
+        datalake_candidates = [
+            f"{hp}/orthanc/orthanc-storage/storage_link",
+            f"{hp}/dataset-service/dataset-service-data/datalake/storage_link",
+            f"{hp}/dataset-service/datalake/storage_link",
+            f"{hp}/dataset-service/datasets/storage_link",
+            f"{hp}/dataset-service/datasets",
+        ]
+        datalake_src = next((p for p in datalake_candidates if os.path.isdir(p)), datalake_candidates[0])
+        datasets_src = f"{hp}/dataset-service/datasets"
+
+        print("B. Set up bindfs mounts on each cluster node (for desktop/jobman datalake and dataset access):")
+        print("   Install bindfs if not already installed (sudo apt-get install -y bindfs), then run:")
+        print("     sudo mkdir -p /var/lib/orthanc /mnt/datalake /mnt/datasets")
+        print(f"     sudo bindfs {hp}/orthanc/orthanc-storage /var/lib/orthanc -o nouser,ro,resolve-symlinks,perms=o+rD")
+        print(f"     sudo bindfs {datalake_src} /mnt/datalake -o ro,resolve-symlinks,perms=o+rD,dev,suid")
+        print(f"     sudo bindfs {datasets_src} /mnt/datasets -o nouser,ro,resolve-symlinks,perms=o+rD")
+        print("   Persist these three mounts in /etc/fstab if you want them to survive node reboots.\n")
+
+    if private_tls_enabled:
+        print("C. Browser Root CA trust:")
+        print(f"   Import {ca_path} into your browser's Authorities store (see README.md for steps per browser).\n")
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument("FLAVOR", help="Which flavor to install (local, federated, t2-install, t3-install)", nargs="?", default="")
@@ -6183,6 +6232,7 @@ if __name__ == '__main__':
 
     install(flavor)
 
+    ca_cert_path = None
     if args.private_tls:
         ca_cert_path = private_tls.configure_cluster_private_tls(
             private_tls_domain,
@@ -6191,5 +6241,12 @@ if __name__ == '__main__':
         )
         if _reconcile_dataset_service_kid_and_tls(CONFIG, ca_cert_path):
             print("Reconciled dataset-service JWKS kid, CA trust, and job templates")
+
+    print_k8s_post_install_instructions(
+        CONFIG,
+        flavor,
+        private_tls_enabled=args.private_tls,
+        ca_cert_path=ca_cert_path,
+    )
 
     exit(0)
