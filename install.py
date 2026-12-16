@@ -2712,20 +2712,10 @@ def install_guacamole(CONFIG: Config, guacamole_user_creator_password: str, auth
 
 
         print(f"\n Waiting for Guacamole pod to be ready...")
-        # Poll until at least one guacamole pod exists, then wait for ready
-        guac_ready = False
-        for _attempt in range(30):
-            _pod = cmd_output(
-                "minikube kubectl -- get pods -n guacamole --no-headers 2>/dev/null"
-                " | grep guacamole-guacamole | grep Running | head -1"
-            ).strip()
-            if _pod:
-                guac_ready = True
-                break
-            time.sleep(10)
-        if not guac_ready:
-            print("  Warning: Guacamole pod did not reach Running state in time")
-        cmd("sleep 30")
+        cmd(
+            f"{KUBECTL} rollout status deployment/guacamole-guacamole -n guacamole --timeout=300s",
+            exit_on_error=False,
+        )
 
         # Create admin group and eucaim-user-creator user using guacli.
         # Use kubectl port-forward so guacli connects to Guacamole via the internal cluster service
@@ -2739,9 +2729,29 @@ def install_guacamole(CONFIG: Config, guacamole_user_creator_password: str, auth
         print(f" Starting port-forward to Guacamole on localhost:{_pf_port}...")
         _pf_proc = subprocess.Popen(_pf_cmd, shell=True,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(3)
-        _guac_url = shlex.quote(f"http://localhost:{_pf_port}/guacamole/")
+        _guac_url_raw = f"http://localhost:{_pf_port}/guacamole/"
+        _guac_url = shlex.quote(_guac_url_raw)
         try:
+            import urllib.request
+            import urllib.error
+            guac_http_ready = False
+            for _ in range(30):
+                if _pf_proc.poll() is not None:
+                    _pf_proc = subprocess.Popen(
+                        _pf_cmd, shell=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                try:
+                    with urllib.request.urlopen(_guac_url_raw, timeout=3):
+                        guac_http_ready = True
+                        break
+                except urllib.error.HTTPError:
+                    guac_http_ready = True
+                    break
+                except Exception:
+                    time.sleep(2)
+            if not guac_http_ready:
+                print("  Warning: Guacamole HTTP endpoint did not respond on port-forward within 60s")
             cmd(f"{guacli_path} --url {_guac_url} --user {_guac_user} --password {_guac_pass}"
                 f" create admin-group cloud-services-and-security-management", exit_on_error=False)
             cmd(f"{guacli_path} --url {_guac_url} --user {_guac_user} --password {_guac_pass}"
@@ -2749,8 +2759,9 @@ def install_guacamole(CONFIG: Config, guacamole_user_creator_password: str, auth
             cmd(f"{guacli_path} --url {_guac_url} --user {_guac_user} --password {_guac_pass}"
                 f" create admin-user service-account-kubernetes-operator --new-user-password {_creator_pass}", exit_on_error=False)
         finally:
-            _pf_proc.terminate()
-            _pf_proc.wait()
+            if _pf_proc.poll() is None:
+                _pf_proc.terminate()
+                _pf_proc.wait()
 
     finally:
         os.chdir(prev_dir)
@@ -4348,7 +4359,7 @@ def create_main_gateway(domain: str, use_tls: bool = True):
 
 
 ## update dataset-service kid after Keycloak is running just in case the kid has changed
-def update_dataset_service_kid_from_keycloak(CONFIG):
+def update_dataset_service_kid_from_keycloak(CONFIG, max_wait: int = 180, retry_interval: int = 10, wait_for_rollout: bool = True):
     '''
     Helper function to update the dataset-service kid after Keycloak is running
     Can be called manually or as part of post-installation steps
@@ -4360,30 +4371,42 @@ def update_dataset_service_kid_from_keycloak(CONFIG):
         import json
         import yaml
 
-        # Download current JWKS
+        # Download current JWKS, retrying until Keycloak responds with an RS256 key.
         jwks_url = f"https://{CONFIG.public_domain}/auth/realms/EUCAIM-NODE/protocol/openid-connect/certs"
         print(f"Fetching JWKS from: {jwks_url}")
 
-        response = requests.get(jwks_url, verify=False, timeout=30)
-        response.raise_for_status()
-        jwks_data = response.json()
-
-        # Find RS256 key
         kid_rs256 = None
-        for key in jwks_data.get('keys', []):
-            if key.get('alg') == 'RS256':
-                kid_rs256 = key.get('kid')
+        last_err = None
+        deadline = time.time() + max(0, max_wait)
+        while True:
+            try:
+                response = requests.get(jwks_url, verify=False, timeout=15)
+                response.raise_for_status()
+                jwks_data = response.json()
+                for key in jwks_data.get('keys', []):
+                    if key.get('alg') == 'RS256' and key.get('kid'):
+                        kid_rs256 = key.get('kid')
+                        break
+                if kid_rs256:
+                    break
+                last_err = RuntimeError("No RS256 key found in JWKS")
+            except Exception as exc:
+                last_err = exc
+            if time.time() >= deadline:
                 break
+            time.sleep(retry_interval)
 
         if not kid_rs256:
-            print(" No RS256 key found in JWKS")
+            print(f" Could not obtain RS256 kid from JWKS ({last_err})")
             return False
 
         print(f" Found RS256 kid: {kid_rs256}")
 
-        # Update dataset-service deployment
+        # Prefer the private manifest (which retains secrets/tokens/passwords) if it already exists.
         dataset_dir = os.path.join(SCRIPT_DIR, "k8s-deploy-node", "dataset-service")
-        deployment_file = os.path.join(dataset_dir, "2-dataset-service.yaml")
+        private_deployment_file = os.path.join(dataset_dir, "2-dataset-service.private.yaml")
+        base_deployment_file = os.path.join(dataset_dir, "2-dataset-service.yaml")
+        deployment_file = private_deployment_file if os.path.exists(private_deployment_file) else base_deployment_file
 
         if not os.path.exists(deployment_file):
             print(f" Dataset service deployment file not found: {deployment_file}")
@@ -4427,17 +4450,18 @@ def update_dataset_service_kid_from_keycloak(CONFIG):
                             env["value"] = json.dumps(config, indent=2)
 
         if updated:
-            # If file is in k8s-deploy-node directory, create private copy
-            if 'k8s-deploy-node' in deployment_file:
-                # Create new file path with .private.yaml suffix
-                base_path = deployment_file.rsplit('.', 1)[0]  # Remove extension
+            # Write updates to 2-dataset-service.private.yaml so the tracked template remains clean.
+            if os.path.basename(deployment_file) == "2-dataset-service.private.yaml":
+                with open(deployment_file, 'w') as f:
+                    yaml.safe_dump_all(docs, f, sort_keys=False)
+            elif 'k8s-deploy-node' in deployment_file:
+                base_path = deployment_file.rsplit('.', 1)[0]
                 private_file_path = base_path + '.private.yaml'
                 with open(private_file_path, 'w') as f:
                     yaml.safe_dump_all(docs, f, sort_keys=False)
                 print(f"Created private copy: {private_file_path}")
                 deployment_file = private_file_path
             else:
-                # For non-k8s-deploy-node files, edit in place
                 with open(deployment_file, 'w') as f:
                     yaml.safe_dump_all(docs, f, sort_keys=False)
 
@@ -4450,12 +4474,12 @@ def update_dataset_service_kid_from_keycloak(CONFIG):
 
                 # Force restart of pods to pick up new kid value
                 print(" Restarting dataset-service pods to apply new kid...")
-                cmd("minikube kubectl -- rollout restart deployment/dataset-service-backend -n dataset-service")
+                cmd("minikube kubectl -- rollout restart deployment/dataset-service-backend -n dataset-service", exit_on_error=False)
 
-                # Wait for rollout to complete
-                print(" Waiting for rollout to complete...")
-                cmd("minikube kubectl -- rollout status deployment/dataset-service-backend -n dataset-service --timeout=120s")
-                print(" Dataset service pods restarted successfully with new kid")
+                if wait_for_rollout:
+                    print(" Waiting for rollout to complete...")
+                    cmd("minikube kubectl -- rollout status deployment/dataset-service-backend -n dataset-service --timeout=120s", exit_on_error=False)
+                    print(" Dataset service pods restarted successfully with new kid")
 
                 return True
             finally:
@@ -4467,6 +4491,46 @@ def update_dataset_service_kid_from_keycloak(CONFIG):
     except Exception as e:
         print(f" Error updating kid: {e}")
         return False
+
+
+def _reconcile_dataset_service_kid_and_tls(CONFIG, ca_cert_path) -> bool:
+    """If dataset-service still has a placeholder JWKS kid after private TLS setup, update it and re-apply CA trust."""
+    if not private_tls.namespace_exists("dataset-service"):
+        return False
+
+    current_cfg = cmd_output(
+        f"{KUBECTL} get deployment dataset-service-backend -n dataset-service "
+        "-o jsonpath='{.spec.template.spec.containers[0].env[?(@.name==\"DATASET_SERVICE_CONFIG\")].value}' 2>/dev/null"
+    )
+    if "UPDATE_ME_WITH_REAL_KID_FROM_JWKS" not in current_cfg:
+        return False
+
+    if not update_dataset_service_kid_from_keycloak(CONFIG, wait_for_rollout=False):
+        return False
+
+    if ca_cert_path is not None:
+        import hashlib
+        from pathlib import Path
+        ca_path = Path(ca_cert_path)
+        if ca_path.is_file():
+            ca_sha256 = hashlib.sha256(ca_path.read_bytes()).hexdigest()
+            private_tls.ensure_ca_configmap("dataset-service", ca_path)
+            private_tls.patch_deployment_env_ca("dataset-service", "dataset-service-backend", ca_sha256)
+
+    cmd(
+        f"{KUBECTL} rollout status deployment/dataset-service-backend -n dataset-service --timeout=180s",
+        exit_on_error=False,
+    )
+    private_tls.patch_dss_job_templates()
+
+    cronjobs_raw = cmd_output(
+        f"{KUBECTL} get cronjob -n kubeapps -o jsonpath='{{.items[*].metadata.name}}' 2>/dev/null"
+    ).strip().strip("'")
+    sync_cronjobs = [c for c in cronjobs_raw.split() if c.startswith("apprepo-kubeapps-sync-")]
+    if sync_cronjobs:
+        private_tls.run_kubeapps_asset_sync(sync_cronjobs)
+
+    return True
 
 
 def package_workstation_charts(CONFIG):
@@ -6088,11 +6152,13 @@ if __name__ == '__main__':
             is_minikube=USE_MINIKUBE,
             force_renew=args.force_renew_tls,
         )
-        private_tls.configure_cluster_private_tls(
+        ca_cert_path = private_tls.configure_cluster_private_tls(
             private_tls_domain,
             private_tls_apiserver_ip,
             is_minikube=USE_MINIKUBE,
         )
+        if _reconcile_dataset_service_kid_and_tls(CONFIG, ca_cert_path):
+            print("Reconciled dataset-service JWKS kid, CA trust, and job templates")
         exit(0)
 
     flavor = str(args.FLAVOR).lower()
@@ -6118,10 +6184,12 @@ if __name__ == '__main__':
     install(flavor)
 
     if args.private_tls:
-        private_tls.configure_cluster_private_tls(
+        ca_cert_path = private_tls.configure_cluster_private_tls(
             private_tls_domain,
             private_tls_apiserver_ip,
             is_minikube=USE_MINIKUBE,
         )
+        if _reconcile_dataset_service_kid_and_tls(CONFIG, ca_cert_path):
+            print("Reconciled dataset-service JWKS kid, CA trust, and job templates")
 
     exit(0)
