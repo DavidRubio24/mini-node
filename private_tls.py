@@ -125,11 +125,8 @@ def run(command_arguments: list[str], input_text: str | None = None, check: bool
     )
 
 
-def is_minikube_environment(kubeapiserver_ip: str = "") -> bool:
-    """Return True if configuration or active tooling points to a Minikube cluster."""
-    normalized_ip = (kubeapiserver_ip or "").strip()
-    if normalized_ip.startswith("192.168.49."):
-        return True
+def is_minikube_environment() -> bool:
+    """Return True if active kubectl context or local Minikube daemon points to a Minikube cluster."""
     kubectl_context_result = run(["kubectl", "config", "current-context"], check=False)
     if kubectl_context_result.returncode == 0 and kubectl_context_result.stdout.strip() == "minikube":
         return True
@@ -137,12 +134,21 @@ def is_minikube_environment(kubeapiserver_ip: str = "") -> bool:
 
 
 def warn_if_k8s_mode_on_minikube(kubeapiserver_ip: str = "") -> None:
-    """Warn if `--k8s` is active while a Minikube cluster appears to be in use."""
-    if is_minikube_environment(kubeapiserver_ip):
+    """Warn if `--k8s` is active while a Minikube cluster or Minikube IP appears to be configured."""
+    if is_minikube_environment():
         print(
             "[WARN] --k8s was specified, but a Minikube cluster was detected. "
             "Minikube-specific steps (Minikube /etc/hosts and kube-apiserver OIDC CA configuration) "
             "will be skipped; omit `--k8s` if targeting Minikube.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    normalized_ip = (kubeapiserver_ip or "").strip()
+    if normalized_ip.startswith("192.168.49."):
+        print(
+            f"[WARN] --k8s was specified, but kubeapiserver_ip ('{normalized_ip}') is still set to a Minikube IP (192.168.49.x). "
+            "Update kubeapiserver_ip in config.private.yaml to your cluster IP, or omit `--k8s` if targeting Minikube.",
             file=sys.stderr,
             flush=True,
         )
@@ -458,27 +464,58 @@ def configure_minikube_apiserver_oidc_ca(ca_certificate_path: Path, ca_sha256: s
         time.sleep(2)
 
 
-def configure_coredns_hosts(cluster_ip: str, domain: str) -> None:
-    """Ensure CoreDNS has exactly one `hosts` block mapping `domain` and subdomains to `cluster_ip`."""
-    print("[INFO] Configuring in-cluster DNS...", flush=True)
-    command_result = run_kubectl(["get", "configmap", "coredns", "-n", "kube-system", "-o", "json"], check=False)
-    if command_result.returncode != 0:
-        return
-    config_map = json.loads(command_result.stdout)
-    original_corefile = config_map.get("data", {}).get("Corefile", "")
-    corefile = original_corefile
+def _build_k3s_coredns_server_block(cluster_ip: str, domain: str) -> str:
+    """Build a dedicated CoreDNS server block for `domain` compatible with k3s `coredns-custom`."""
+    return (
+        f"{domain}:53 {{\n"
+        f"    errors\n"
+        f"    cache 30\n"
+        f"    hosts {{\n"
+        f"        {cluster_ip} {domain}\n"
+        f"        {cluster_ip} auth.{domain}\n"
+        f"        {cluster_ip} harbor.{domain}\n"
+        f"        fallthrough\n"
+        f"    }}\n"
+        f"    forward . /etc/resolv.conf\n"
+        f"}}\n"
+    )
 
+
+def _strip_duplicate_bare_hosts_blocks(corefile: str) -> str:
+    """Remove bare `hosts { ... }` blocks when a file-backed `hosts <file> { ... }` block is present."""
+    if not re.search(r"(?ms)^[ \t]*hosts\s+[^\s{]+\s*\{.*?^[ \t]*\}\n?", corefile):
+        return corefile
+    return re.sub(r"(?ms)^[ \t]*hosts\s*\{.*?^[ \t]*\}\n?", "", corefile)
+
+
+def _merge_corefile_hosts(corefile: str, cluster_ip: str, domain: str) -> str | None:
+    """Merge managed domain entries into a single `hosts` block in a standard Corefile."""
     managed_hostnames = {domain, f"auth.{domain}", f"harbor.{domain}"}
+    host_blocks = list(re.finditer(r"(?ms)^([ \t]*)hosts(?:\s+([^\s{]+))?\s*\{(.*?)^[ \t]*\}\n?", corefile))
+
+    hosts_file = None
+    directive_lines = []
     existing_entries = []
-    host_blocks = list(re.finditer(r"(?ms)^\s*hosts\s*\{.*?^\s*\}\n?", corefile))
+    block_indent = None
 
     for block in host_blocks:
-        for line in block.group(0).splitlines()[1:-1]:
+        if block_indent is None:
+            block_indent = block.group(1)
+        if hosts_file is None and block.group(2):
+            hosts_file = block.group(2)
+        for line in block.group(3).splitlines():
             entry = line.strip()
-            if not entry or entry == "fallthrough":
+            if not entry:
                 continue
             parts = entry.split()
-            if len(parts) >= 2 and any(hostname in managed_hostnames for hostname in parts[1:]):
+            keyword = parts[0].lower()
+            if keyword == "fallthrough":
+                continue
+            if keyword in {"ttl", "reload", "no_reverse"} or len(parts) < 2:
+                if entry not in directive_lines:
+                    directive_lines.append(entry)
+                continue
+            if any(hostname in managed_hostnames for hostname in parts[1:]):
                 continue
             if entry not in existing_entries:
                 existing_entries.append(entry)
@@ -488,28 +525,78 @@ def configure_coredns_hosts(cluster_ip: str, domain: str) -> None:
         if entry not in existing_entries:
             existing_entries.append(entry)
 
-    unified_hosts_block = (
-        "    hosts {\n"
-        + "".join(f"        {entry}\n" for entry in existing_entries)
-        + "        fallthrough\n"
-        + "    }\n"
-    )
-
+    stripped_corefile = corefile
     for block in reversed(host_blocks):
-        corefile = corefile[:block.start()] + corefile[block.end():]
+        stripped_corefile = stripped_corefile[:block.start()] + stripped_corefile[block.end():]
 
-    kubernetes_match = re.search(r"(?m)^([ \t]*)kubernetes\b", corefile)
+    kubernetes_match = re.search(r"(?m)^([ \t]*)kubernetes\b", stripped_corefile)
+    ready_match = re.search(r"(?m)^([ \t]*)ready\r?\n", stripped_corefile)
     if kubernetes_match:
         insert_index = kubernetes_match.start()
-        corefile = corefile[:insert_index] + unified_hosts_block + corefile[insert_index:]
+        indent = block_indent if block_indent is not None else kubernetes_match.group(1)
+    elif ready_match:
+        insert_index = ready_match.end()
+        indent = block_indent if block_indent is not None else ready_match.group(1)
     else:
-        ready_match = re.search(r"(?m)^([ \t]*ready\r?\n)", corefile)
-        if ready_match:
-            insert_index = ready_match.end()
-            corefile = corefile[:insert_index] + unified_hosts_block + corefile[insert_index:]
+        return None
+
+    header = f"{indent}hosts {hosts_file} {{\n" if hosts_file else f"{indent}hosts {{\n"
+    unified_hosts_block = (
+        header
+        + "".join(f"{indent}    {directive}\n" for directive in directive_lines)
+        + "".join(f"{indent}    {entry}\n" for entry in existing_entries)
+        + f"{indent}    fallthrough\n"
+        + f"{indent}}}\n"
+    )
+    return stripped_corefile[:insert_index] + unified_hosts_block + stripped_corefile[insert_index:]
+
+
+def configure_coredns_hosts(cluster_ip: str, domain: str) -> None:
+    """Configure in-cluster DNS for `domain` (using `coredns-custom` on k3s or merging `Corefile` `hosts`)."""
+    print("[INFO] Configuring in-cluster DNS...", flush=True)
+    command_result = run_kubectl(["get", "configmap", "coredns", "-n", "kube-system", "-o", "json"], check=False)
+    if command_result.returncode != 0:
+        return
+    config_map = json.loads(command_result.stdout)
+    original_corefile = config_map.get("data", {}).get("Corefile", "")
+
+    if "import /etc/coredns/custom/*.server" in original_corefile:
+        needs_restart = False
+        repaired_corefile = _strip_duplicate_bare_hosts_blocks(original_corefile)
+        if repaired_corefile != original_corefile:
+            config_map["data"]["Corefile"] = repaired_corefile
+            run_kubectl(["apply", "-f", "-"], input_text=json.dumps(prepare_manifest_for_apply(config_map)))
+            needs_restart = True
+
+        custom_cm_result = run_kubectl(
+            ["get", "configmap", "coredns-custom", "-n", "kube-system", "-o", "json"],
+            check=False,
+        )
+        if custom_cm_result.returncode == 0:
+            custom_cm = json.loads(custom_cm_result.stdout)
         else:
-            print("[WARN] Could not find insertion point in CoreDNS Corefile.", flush=True)
-            return
+            custom_cm = {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "coredns-custom", "namespace": "kube-system"},
+                "data": {},
+            }
+        custom_data = custom_cm.setdefault("data", {})
+        server_block = _build_k3s_coredns_server_block(cluster_ip, domain)
+        if custom_data.get("mininode.server") != server_block:
+            custom_data["mininode.server"] = server_block
+            run_kubectl(["apply", "-f", "-"], input_text=json.dumps(prepare_manifest_for_apply(custom_cm)))
+            needs_restart = True
+
+        if needs_restart:
+            run_kubectl(["rollout", "restart", "deployment/coredns", "-n", "kube-system"], check=False)
+            run_kubectl(["rollout", "status", "deployment/coredns", "-n", "kube-system", "--timeout=120s"], check=False)
+        return
+
+    corefile = _merge_corefile_hosts(original_corefile, cluster_ip, domain)
+    if corefile is None:
+        print("[WARN] Could not find insertion point in CoreDNS Corefile.", flush=True)
+        return
 
     if corefile == original_corefile:
         return

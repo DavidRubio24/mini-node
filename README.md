@@ -185,11 +185,16 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 ### Option B — Production Kubernetes cluster
 
+> `--k8s` deploys onto an **already-running** Kubernetes cluster (it does not install Kubernetes itself). `kubectl cluster-info` must already succeed before running `install.py --k8s`.
+
 1. **Prepare the environment**
    - Ensure all required software has been installed *(see [Required Software](#required-software) above)*.
-     Ensure `kubectl` is configured for the target cluster: `kubectl cluster-info`
+     Ensure `kubectl` is configured and connected to your target cluster: `kubectl cluster-info`
    - Ensure all required repositories have been downloaded *(see [Required Repositories](#required-repositories) above)*.
-   - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*.
+   - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*:
+     - `kubeapiserver_ip`: replace the Minikube default (`192.168.49.2:8443`) with your Kubernetes API server endpoint.
+     - `nfs_server` / `nfs_share`: set these if backing `host_path` (e.g., `/pv`) with NFS; if deploying without NFS set `nfs_server: ""` or `install.py` will try to mount `/pv`.
+     - `host_path`: ensure the configured local directory exists on the node when not using NFS (e.g., `mkdir -p /home/ubuntu/k3s-data` with `host_path: "/home/ubuntu/k3s-data/"`).
 
 2. **Run the installation**
    - Public domain (Let's Encrypt):

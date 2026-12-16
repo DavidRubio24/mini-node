@@ -246,6 +246,27 @@ def _dynamic_provisioning_available(sc_name: str) -> bool:
     return True
 
 
+_RWO_ONLY_PROVISIONERS = {
+    "rancher.io/local-path",
+    "openebs.io/local",
+    "kubernetes.io/aws-ebs",
+    "ebs.csi.aws.com",
+    "pd.csi.storage.gke.io",
+    "disk.csi.azure.com",
+}
+
+
+def _storage_class_is_rwo_only(sc_name: str) -> bool:
+    """Return True if the StorageClass provisioner only supports ReadWriteOnce access modes."""
+    sc_name = (sc_name or "").strip()
+    if not sc_name:
+        return False
+    provisioner = _normalize_storage_class_name(cmd_output(
+        f"{KUBECTL} get storageclass {shlex.quote(sc_name)} -o jsonpath='{{.provisioner}}' 2>/dev/null"
+    ))
+    return provisioner in _RWO_ONLY_PROVISIONERS
+
+
 def _nfs_server_base():
     """Detect NFS server and base path from managed-nfs-storage StorageClass.
     Returns (server, base_path) or (None, None) in minikube mode or if not found."""
@@ -300,23 +321,27 @@ def ensure_nfs_hostpath_mount(config):
     cmd("sudo systemctl daemon-reload", exit_on_error=False)
     cmd(f"sudo mountpoint -q {shlex.quote(mount_point)} || sudo mount {shlex.quote(mount_point)}", exit_on_error=False)
 
-    mounted_from = cmd_output(f"findmnt -n -o SOURCE --target {shlex.quote(mount_point)} 2>/dev/null").strip()
+    mounted_from = cmd_output(f"findmnt -n -o SOURCE --mountpoint {shlex.quote(mount_point)} 2>/dev/null").strip()
     if mounted_from:
         print(f" NFS mount active on {mount_point}: {mounted_from}")
     else:
-        print(f"  Warning: could not verify active mount on {mount_point}")
+        print(f"  Warning: {mount_point} is not mounted (verify nfs-common and nfs_server/nfs_share in {DEFAULT_CONFIG_FILE_PATH})")
 
 
 def _convert_hostpath_pvs_to_nfs(yaml_path: str, namespace: str = ""):
-    """Read a multi-doc YAML file, convert hostPath PVs to NFS,
-    delete existing PVs with the same names (immutable after creation),
-    create the target directories on the NFS export,
-    write a private copy, and return the path to apply.
-    Returns the original path if no PVs were found or not in K8s mode."""
+    """Read a multi-doc YAML file and adapt hostPath PVs for --k8s mode.
+
+    If an NFS server is configured/detected, convert hostPath PVs to NFS.
+    Otherwise, rewrite /var/hostpath-provisioner/... paths to CONFIG.host_path/...
+    Delete existing PVs with the same names if immutable fields would change,
+    create target directories, write a private copy, and return the path to apply.
+    Returns the original path if no PVs were updated or in Minikube mode.
+    """
     if USE_MINIKUBE or not os.path.exists(yaml_path):
         return yaml_path
     nfs_server, nfs_base = _nfs_server_base()
-    if not nfs_server:
+    host_path = str(getattr(CONFIG, "host_path", "") or "").strip().rstrip("/")
+    if not nfs_server and (not host_path or host_path == "/var/hostpath-provisioner"):
         return yaml_path
     try:
         with open(yaml_path) as f:
@@ -329,19 +354,47 @@ def _convert_hostpath_pvs_to_nfs(yaml_path: str, namespace: str = ""):
             continue
         if d.get("kind") == "PersistentVolume":
             spec = d.get("spec") or {}
-            hp = spec.pop("hostPath", None)
-            if not hp:
-                continue
-            _name = d.get("metadata", {}).get("name", "")
-            _nfs_path = nfs_base + hp["path"].replace("/var/hostpath-provisioner", "")
-            cmd(f"{KUBECTL} delete pv {_name} --ignore-not-found --timeout=10s --force --grace-period=0 2>/dev/null", exit_on_error=False)
-            cmd(f"sudo mkdir -p {_nfs_path}", exit_on_error=False)
-            cmd(f"sudo chmod -R 777 {_nfs_path}", exit_on_error=False)
-            spec["nfs"] = {"server": nfs_server, "path": _nfs_path}
-            spec["storageClassName"] = ""
-            print(f"  NFS-converted PV {_name} -> {nfs_server}:{_nfs_path}")
-            changed = True
-        elif d.get("kind") == "PersistentVolumeClaim":
+            if nfs_server:
+                hp = spec.pop("hostPath", None)
+                if not hp:
+                    continue
+                _name = d.get("metadata", {}).get("name", "")
+                _nfs_path = nfs_base + hp["path"].replace("/var/hostpath-provisioner", "")
+                cmd(f"{KUBECTL} delete pv {shlex.quote(_name)} --ignore-not-found --timeout=10s --force --grace-period=0 2>/dev/null", exit_on_error=False)
+                cmd(f"sudo mkdir -p {shlex.quote(_nfs_path)}", exit_on_error=False)
+                cmd(f"sudo chmod -R 777 {shlex.quote(_nfs_path)}", exit_on_error=False)
+                spec["nfs"] = {"server": nfs_server, "path": _nfs_path}
+                spec["storageClassName"] = ""
+                print(f"  NFS-converted PV {_name} -> {nfs_server}:{_nfs_path}")
+                changed = True
+            else:
+                hp = spec.get("hostPath")
+                if not isinstance(hp, dict):
+                    continue
+                orig_path = str(hp.get("path", "") or "")
+                if not orig_path.startswith("/var/hostpath-provisioner"):
+                    continue
+                _name = d.get("metadata", {}).get("name", "")
+                _suffix = orig_path[len("/var/hostpath-provisioner"):]
+                _local_path = host_path + _suffix
+                if _name:
+                    existing_pv = cmd_output(
+                        f"{KUBECTL} get pv {shlex.quote(_name)} -o name 2>/dev/null"
+                    ).strip()
+                    existing_path = cmd_output(
+                        f"{KUBECTL} get pv {shlex.quote(_name)} -o jsonpath='{{.spec.hostPath.path}}' 2>/dev/null"
+                    ).strip().strip("'")
+                    if existing_pv and existing_path != _local_path:
+                        cmd(
+                            f"{KUBECTL} delete pv {shlex.quote(_name)} --ignore-not-found --timeout=10s --force --grace-period=0 2>/dev/null",
+                            exit_on_error=False,
+                        )
+                cmd(f"sudo mkdir -p {shlex.quote(_local_path)}", exit_on_error=False)
+                cmd(f"sudo chmod 777 {shlex.quote(_local_path)}", exit_on_error=False)
+                hp["path"] = _local_path
+                print(f"  Rewrote hostPath PV {_name} -> {_local_path}")
+                changed = True
+        elif nfs_server and d.get("kind") == "PersistentVolumeClaim":
             d.setdefault("spec", {})["storageClassName"] = ""
             changed = True
     if not changed:
@@ -699,6 +752,47 @@ def wait_for_kube_apiserver(max_wait: int = 180, interval: int = 5, context: str
     return False
 
 
+def verify_cluster_reachable():
+    """Fail fast before mutating host files if the target Kubernetes API server is unreachable."""
+    probe_cmd = shlex.split(KUBECTL) + ["get", "--raw=/readyz", "--request-timeout=10s"]
+    result = subprocess.run(probe_cmd, capture_output=True, text=True)
+    if result.returncode == 0 and result.stdout.strip().strip("'\"") == "ok":
+        return
+
+    # Fall back to /healthz for older Kubernetes clusters
+    fallback_cmd = shlex.split(KUBECTL) + ["get", "--raw=/healthz", "--request-timeout=10s"]
+    fallback_result = subprocess.run(fallback_cmd, capture_output=True, text=True)
+    if fallback_result.returncode == 0 and fallback_result.stdout.strip().strip("'\"") == "ok":
+        return
+
+    err_detail = (result.stderr or fallback_result.stderr or result.stdout or "").strip()
+    print("\n" + "=" * 80, file=sys.stderr)
+    if USE_MINIKUBE:
+        print("ERROR: Cannot reach Minikube Kubernetes API server.", file=sys.stderr)
+        if err_detail:
+            print(f"Details: {err_detail}", file=sys.stderr)
+        host_path = (getattr(CONFIG, "host_path", "") or "/home/ubuntu/minikube-data").rstrip("/")
+        print(
+            "Start Minikube first, e.g.:\n"
+            f'  mkdir -p {host_path}\n'
+            f'  minikube start --mount --mount-string="{host_path}:/var/hostpath-provisioner"',
+            file=sys.stderr,
+        )
+    else:
+        print("ERROR: --k8s mode cannot reach a Kubernetes cluster via `kubectl`.", file=sys.stderr)
+        if err_detail:
+            print(f"Details: {err_detail}", file=sys.stderr)
+        print(
+            "`install.py --k8s` deploys onto an existing Kubernetes cluster (it does not install Kubernetes).\n"
+            "Either:\n"
+            "  - Set up / configure `~/.kube/config` for your cluster and verify `kubectl cluster-info` succeeds, or\n"
+            "  - Omit `--k8s` and start Minikube (`minikube start ...`) for a single-node deployment.",
+            file=sys.stderr,
+        )
+    print("=" * 80, file=sys.stderr)
+    exit(1)
+
+
 def rollback_kube_apiserver_oidc_flags() -> bool:
     """Remove OIDC flags from kube-apiserver manifest and wait for recovery."""
     print(" Attempting kube-apiserver OIDC rollback (remove --oidc-* flags)...")
@@ -755,6 +849,9 @@ def ensure_orthanc_wrapper_runtime(wrapper_dir: str) -> bool:
     if subprocess.run(["bash", "-lc", "command -v npm >/dev/null 2>&1"], capture_output=True).returncode != 0:
         print(f"  Warning: npm is not installed; orthanc-wrapper runtime dependencies cannot be bootstrapped in {wrapper_dir}")
         return False
+
+    if not os.access(server_dir, os.W_OK):
+        cmd(f"sudo chown -R {os.getuid()}:{os.getgid()} {shlex.quote(wrapper_dir)}", exit_on_error=False)
 
     print(f"  Installing orthanc-wrapper runtime dependencies in {server_dir}...")
     for install_cmd in [
@@ -1049,18 +1146,6 @@ def install_keycloak(auth_client_secrets: Auth_client_secrets):
         pv_docs  = [d for d in docs if isinstance(d, dict) and d.get("kind") == "PersistentVolume"]
         pvc_docs = [d for d in docs if isinstance(d, dict) and d.get("kind") == "PersistentVolumeClaim"]
 
-        # Prefer dynamic provisioning when available; fall back to static binding
-        # only if dynamic storage is not healthy/available.
-        dynamic_ok = _dynamic_provisioning_available(_sc)
-        use_static_binding = bool(pv_docs) and not dynamic_ok
-        if dynamic_ok:
-            print(f" Using dynamic provisioning with StorageClass '{_sc}'")
-        elif pv_docs:
-            print(" Dynamic provisioning unavailable; falling back to static PV/PVC binding")
-        else:
-            print(" Dynamic provisioning unavailable and no PV docs found in dep0_volumes.yaml")
-        pv_by_claim = {}
-
         # In K8s mode, resolve NFS endpoint (config override first, then StorageClass)
         nfs_server = None
         nfs_base = "/pv"
@@ -1070,6 +1155,63 @@ def install_keycloak(auth_client_secrets: Auth_client_secrets):
             if nfs_info[0]:
                 nfs_server, nfs_base = nfs_info
                 print(f" Detected NFS server: {nfs_server}{nfs_base}")
+
+        # Prefer dynamic provisioning when available; fall back to static binding
+        # only if dynamic storage is not healthy/available.
+        # In --k8s mode, Keycloak copies themes/JARs/realm into _kc_base on host/NFS,
+        # so synthesize static PVs pointing at _kc_base when dep0_volumes.yaml omits PVs.
+        dynamic_ok = _dynamic_provisioning_available(_sc)
+        if not USE_MINIKUBE and not pv_docs and pvc_docs:
+            kc_pv_names = {
+                "postgres-data": "pv-postgres-data-keycloak",
+                "themes-data": "pv-themes-data",
+                "standalone-deployments": "pv-standalone-deployments",
+            }
+            for d in pvc_docs:
+                pvc_name = (d.get("metadata") or {}).get("name", "")
+                if not pvc_name:
+                    continue
+                pv_name = kc_pv_names.get(pvc_name, f"pv-{pvc_name}")
+                storage_req = (
+                    ((d.get("spec") or {}).get("resources") or {}).get("requests") or {}
+                ).get("storage", "1Gi")
+                pv_spec = {
+                    "capacity": {"storage": storage_req},
+                    "accessModes": ["ReadWriteMany"],
+                    "persistentVolumeReclaimPolicy": "Retain",
+                    "storageClassName": "",
+                    "claimRef": {"namespace": "keycloak", "name": pvc_name},
+                }
+                if nfs_server:
+                    pv_spec["nfs"] = {
+                        "server": nfs_server,
+                        "path": f"{nfs_base.rstrip('/')}/keycloak/{pvc_name}",
+                    }
+                else:
+                    kc_dir = os.path.join(_kc_base, pvc_name)
+                    cmd(f"sudo mkdir -p {shlex.quote(kc_dir)}", exit_on_error=False)
+                    cmd(f"sudo chmod 777 {shlex.quote(kc_dir)}", exit_on_error=False)
+                    pv_spec["hostPath"] = {
+                        "path": kc_dir,
+                        "type": "DirectoryOrCreate",
+                    }
+                pv_docs.append({
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolume",
+                    "metadata": {"name": pv_name},
+                    "spec": pv_spec,
+                })
+            use_static_binding = True
+            print(f" Synthesized {len(pv_docs)} static Keycloak PV(s) under {_kc_base} (--k8s mode)")
+        else:
+            use_static_binding = bool(pv_docs) and not dynamic_ok
+            if dynamic_ok:
+                print(f" Using dynamic provisioning with StorageClass '{_sc}'")
+            elif pv_docs:
+                print(" Dynamic provisioning unavailable; falling back to static PV/PVC binding")
+            else:
+                print(" Dynamic provisioning unavailable and no PV docs found in dep0_volumes.yaml")
+        pv_by_claim = {}
 
         for d in pv_docs:
             meta = d.get('metadata') or {}
@@ -1100,6 +1242,12 @@ def install_keycloak(auth_client_secrets: Auth_client_secrets):
                     }
                     d['spec']['storageClassName'] = ""
                     print(f"  Converted PV {d['metadata']['name']} to NFS: {nfs_server}:{nfs_base + hp['path'].replace('/var/hostpath-provisioner', '')}")
+            elif not USE_MINIKUBE and 'spec' in d:
+                hp = d['spec'].get('hostPath')
+                if isinstance(hp, dict) and str(hp.get('path', '')).startswith('/var/hostpath-provisioner'):
+                    host_root = str(getattr(CONFIG, 'host_path', '') or '').strip().rstrip('/')
+                    if host_root:
+                        hp['path'] = host_root + hp['path'][len('/var/hostpath-provisioner'):]
 
         for d in pvc_docs:
             d.setdefault('spec', {})
@@ -1261,6 +1409,10 @@ def install_keycloak(auth_client_secrets: Auth_client_secrets):
         cmd(f"minikube cp {realm_config_file_private_path} minikube:/var/hostpath-provisioner/keycloak/standalone-deployments/")
     else:
         cmd(f"sudo cp {realm_config_file_private_path} {_standalone_deployments_dir}/")
+        cmd(
+            f"sudo chmod -R a+rwX {shlex.quote(_themes_data_dir)} {shlex.quote(_standalone_deployments_dir)}",
+            exit_on_error=False,
+        )
 
     cmd(f"{KUBECTL} apply -f dep2_database.yaml -n keycloak")
 
@@ -1968,28 +2120,33 @@ def install_dataset_explorer(CONFIG):
             print(json.dumps(config_data, indent=2))
             print("=" * 50 + "\n")
 
-        # Build the React application using Docker
-        print("\nBuilding dataset-explorer React application with Docker...")
+        # Build the React application using an available container runtime or local npm.
+        print("\nBuilding dataset-explorer React application...")
         print(" This may take a few minutes...")
 
-        # Use a container runtime to build without installing npm locally.
-        # In K8s mode, Docker is often unavailable; use nerdctl (containerd CLI).
-        if USE_MINIKUBE:
+        node_build_cmd = 'bash -c "cd /home/node/app && npm install && npm run build-mini-node"'
+        container_runtime = next(
+            (
+                rt for rt in ("docker", "nerdctl", "podman")
+                if shutil.which(rt) and subprocess.run([rt, "info"], capture_output=True).returncode == 0
+            ),
+            None,
+        )
+        if container_runtime:
+            print(f" Using container runtime: {container_runtime}")
             build_result = cmd(
-                'docker run --rm -v $(pwd):/home/node/app node:24.9-slim '
-                'bash -c "cd /home/node/app && npm install && npm run build-mini-node"',
-                exit_on_error=False
+                f'{container_runtime} run --rm -v $(pwd):/home/node/app node:24.9-slim {node_build_cmd}',
+                exit_on_error=False,
             )
+        elif shutil.which("npm"):
+            print(" Using local npm installation...")
+            build_result = cmd("npm install && npm run build-mini-node", exit_on_error=False)
         else:
-            build_result = cmd(
-                'nerdctl run --rm -v $(pwd):/home/node/app node:24.9-slim '
-                'bash -c "cd /home/node/app && npm install && npm run build-mini-node"',
-                exit_on_error=False
-            )
+            print("  Error: Build failed — no working build runtime found (checked: docker, nerdctl, podman, npm)")
+            return
 
         if build_result != 0:
             print("  Error: Build failed")
-            print("  Make sure the selected container runtime is installed and running")
             return
 
         print(" Build completed successfully")
@@ -2213,9 +2370,32 @@ def install_fem_client(CONFIG: Config, auth_client_secrets: Auth_client_secrets)
     cmd(f"sudo chmod 0755 {homes_path}")
     print(f" Ensured homes directory: {homes_path}")
 
+    # --- Adapt FEM PVC to cluster StorageClass (e.g. local-path only supports RWO) ---
+    pvs_fem_src = os.path.join(fem_dir, "pvs-fem.yaml")
+    pvs_fem_priv = os.path.join(fem_dir, "pvs-fem.private.yaml")
+    _sc_fem = _detect_storage_class()
+    _rwo_fem = _storage_class_is_rwo_only(_sc_fem) if _sc_fem else False
+    fem_pvs_manifest = pvs_fem_src
+    if os.path.exists(pvs_fem_src):
+        try:
+            with open(pvs_fem_src, "r") as f:
+                fem_pvc_docs = [d for d in yaml.safe_load_all(f) if isinstance(d, dict)]
+            for doc in fem_pvc_docs:
+                if doc.get("kind") == "PersistentVolumeClaim":
+                    spec = doc.setdefault("spec", {})
+                    if _sc_fem:
+                        spec["storageClassName"] = _sc_fem
+                        if _rwo_fem:
+                            spec["accessModes"] = ["ReadWriteOnce"]
+            with open(pvs_fem_priv, "w") as f:
+                yaml.safe_dump_all(fem_pvc_docs, f, sort_keys=False)
+            fem_pvs_manifest = pvs_fem_priv
+        except Exception as e:
+            print(f"  Warning: could not adapt pvs-fem.yaml ({e}), using original manifest")
+
     # --- Apply manifests in order ---
     manifests = [
-        os.path.join(fem_dir, "pvs-fem.yaml"),
+        fem_pvs_manifest,
         secret_priv,
         cm_priv,
         os.path.join(fem_dir, "service-fem.yaml"),
@@ -2242,31 +2422,50 @@ def install_guacamole(CONFIG: Config, guacamole_user_creator_password: str, auth
         cmd("minikube kubectl -- create namespace guacamole || true")
         # Adapt the guacamole-postgresql PVC to a storage class available in the cluster.
         pvc_path = os.path.join(os.getcwd(), "postgresql-pvc.yaml")
+        pvc_private_path = os.path.join(os.getcwd(), "postgresql-pvc.private.yaml")
         with open(pvc_path, 'r') as f:
             pvc_docs = list(yaml.safe_load_all(f))
         updated = False
         # Keep only PVCs and set/remove storageClassName depending on cluster capabilities.
         new_docs = []
         _sc = _detect_storage_class()
+        rwo_only = _storage_class_is_rwo_only(_sc) if _sc else False
         for doc in pvc_docs:
-            if doc.get('kind') == 'PersistentVolumeClaim':
+            if isinstance(doc, dict) and doc.get('kind') == 'PersistentVolumeClaim':
                 if 'spec' not in doc:
                     doc['spec'] = {}
                 if _sc:
                     doc['spec']['storageClassName'] = _sc
+                    if rwo_only:
+                        doc['spec']['accessModes'] = ['ReadWriteOnce']
                 else:
                     doc['spec']['storageClassName'] = ""
                 new_docs.append(doc)
                 updated = True
             # Ignore PersistentVolume documents.
         if updated:
-            with open(pvc_path, 'w') as f:
+            with open(pvc_private_path, 'w') as f:
                 yaml.safe_dump_all(new_docs, f, sort_keys=False)
             if _sc:
-                print(f"Adapted postgresql-pvc.yaml for Guacamole: PVC only and storageClassName={_sc}")
+                mode_note = ", accessModes=[ReadWriteOnce]" if rwo_only else ""
+                print(f"Adapted postgresql-pvc.private.yaml for Guacamole: PVC only and storageClassName={_sc}{mode_note}")
             else:
-                print("Adapted postgresql-pvc.yaml for Guacamole: PVC only and no forced storageClassName")
-        cmd("minikube kubectl -- apply -f postgresql-pvc.yaml -n guacamole")
+                print("Adapted postgresql-pvc.private.yaml for Guacamole: PVC only and no forced storageClassName")
+            if rwo_only:
+                existing_phase = cmd_output(
+                    f"{KUBECTL} get pvc guacamole-postgresql -n guacamole -o jsonpath='{{.status.phase}}' 2>/dev/null"
+                ).strip().strip("'")
+                existing_modes = cmd_output(
+                    f"{KUBECTL} get pvc guacamole-postgresql -n guacamole -o jsonpath='{{.spec.accessModes[*]}}' 2>/dev/null"
+                ).strip().strip("'")
+                if existing_phase == "Pending" and "ReadWriteMany" in existing_modes:
+                    cmd(
+                        f"{KUBECTL} delete pvc guacamole-postgresql -n guacamole --ignore-not-found=true",
+                        exit_on_error=False,
+                    )
+            cmd(f"{KUBECTL} apply -f {shlex.quote(pvc_private_path)} -n guacamole")
+        else:
+            cmd(f"{KUBECTL} apply -f {shlex.quote(pvc_path)} -n guacamole")
 
         # 1. Update PostgreSQL values in a private file
         postgresql_values_file = "postgresql-values.yaml"
@@ -3454,7 +3653,7 @@ def install_cert_manager(CONFIG):
         print("Installing cert-manager v1.18.2...")
         cert_manager_success = _install_and_wait()
 
-    if not cert_manager_success:
+    if USE_MINIKUBE and not cert_manager_success:
         print("Trying direct installation as fallback...")
         cert_manager_success = _install_and_wait()
 
@@ -3466,7 +3665,10 @@ def install_cert_manager(CONFIG):
 
     print("\n" + "="*80)
     print("ERROR: Unable to install functional cert-manager")
-    print("Even with pre-loaded images, installation failed.")
+    if USE_MINIKUBE:
+        print("Even with pre-loaded images, installation failed.")
+    else:
+        print("Verify cluster connectivity (`kubectl cluster-info`) and check `kubectl get pods -n cert-manager`.")
     print("="*80)
 
     print("Installation cannot continue without functional cert-manager.")
@@ -4880,17 +5082,22 @@ def apply_pod_priorities():
     else:
         print(f"  Warning: API server may not be ready, proceeding anyway")
 
+    failed = []
     for priority_file in priority_files:
         file_path = os.path.join(priorities_dir, priority_file)
         if os.path.exists(file_path):
             print(f" Applying {priority_file}...")
             # --validate=false avoids a remote openapi fetch that fails when the API
             # server has just restarted (e.g. after OIDC reconfiguration).
-            cmd(f"minikube kubectl -- apply --validate=false -f {file_path}", exit_on_error=False)
+            if cmd(f"minikube kubectl -- apply --validate=false -f {file_path}", exit_on_error=False) != 0:
+                failed.append(priority_file)
         else:
             print(f"  Warning: {priority_file} not found, skipping")
 
-    print(f" Pod priority classes applied successfully")
+    if failed:
+        print(f"  Warning: failed to apply pod priority classes: {', '.join(failed)}")
+    else:
+        print(" Pod priority classes applied successfully")
 
 def install_orthanc(CONFIG, auth_client_secrets=None):
     '''Install Orthanc PACS server - uses dataset-service namespace and shares datalake-data PVC'''
@@ -5062,7 +5269,8 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
                 "chmod +x \"$TARGET\"/restart_node_server.sh 2>/dev/null || true; "
                 "chmod +x \"$TARGET\"/update_app.sh 2>/dev/null || true; "
                 "chmod 644 \"$TARGET\"/orthanc-wrapper.tar.gz 2>/dev/null || true; "
-                "chmod -R 755 \"$TARGET\"'",
+                "chmod -R 755 \"$TARGET\"; "
+                f"chown -R {os.getuid()}:{os.getgid()} \"$TARGET\"'",
                 exit_on_error=False,
             )
             if copy_ret != 0:
@@ -5129,9 +5337,16 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
         script_source = os.path.join(orthanc_dir, "scripts", "script.lua")
         script_dest_candidates = [
             os.path.join(CONFIG.host_path, "orthanc", "orthanc-storage", "scripts", "script.lua"),
-            "/var/hostpath-provisioner/orthanc/orthanc-storage/scripts/script.lua",
-            "/pv/orthanc/orthanc-storage/scripts/script.lua",
         ]
+        if USE_MINIKUBE:
+            script_dest_candidates.append("/var/hostpath-provisioner/orthanc/orthanc-storage/scripts/script.lua")
+        else:
+            _nfs_srv, _nfs_dir = _nfs_server_base()
+            if _nfs_srv and _nfs_dir:
+                script_dest_candidates.append(
+                    os.path.join(_nfs_dir, "orthanc", "orthanc-storage", "scripts", "script.lua")
+                )
+        script_dest_candidates = list(dict.fromkeys(script_dest_candidates))
         if os.path.exists(script_source):
             copied = False
             for script_dest in script_dest_candidates:
@@ -5142,6 +5357,16 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
                     os.chmod(script_dest, 0o644)
                     print(f" Copying script.lua to {script_dest}...")
                     copied = True
+                except PermissionError:
+                    if (
+                        cmd(f"sudo mkdir -p {shlex.quote(dest_dir)}", exit_on_error=False) == 0
+                        and cmd(f"sudo cp -f {shlex.quote(script_source)} {shlex.quote(script_dest)}", exit_on_error=False) == 0
+                    ):
+                        cmd(f"sudo chmod 644 {shlex.quote(script_dest)}", exit_on_error=False)
+                        print(f" Copying script.lua to {script_dest}...")
+                        copied = True
+                    else:
+                        print(f"  Warning: could not copy script.lua to {script_dest}: permission denied")
                 except Exception as exc:
                     print(f"  Warning: could not copy script.lua to {script_dest}: {exc}")
             if copied:
@@ -5249,6 +5474,18 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
             if oc and oc.db_orthanc_password:
                 print(" Reconciling Orthanc DB password with configured secret...")
                 cmd("minikube kubectl -- wait --for=condition=available --timeout=180s deployment/orthanc-db -n orthanc || true")
+                db_ready = False
+                for _ in range(30):
+                    if cmd(
+                        f"{KUBECTL} exec -n orthanc deploy/orthanc-db -- pg_isready -U postgres >/dev/null 2>&1",
+                        exit_on_error=False,
+                        echo=False,
+                    ) == 0:
+                        db_ready = True
+                        break
+                    time.sleep(2)
+                if not db_ready:
+                    print("  Warning: orthanc-db PostgreSQL did not become ready within 60s; attempting password sync anyway")
                 sql_pw = (oc.db_orthanc_password or '').replace("'", "''")
                 sql_stmt = f"ALTER USER postgres WITH PASSWORD '{sql_pw}';"
                 cmd(
@@ -5379,7 +5616,8 @@ def install_clinical_data_sql_db():
         # Apply PVC
         if os.path.exists("0-pvc.yaml"):
             print(" Applying persistent volume claims (0-pvc.yaml)...")
-            cmd("minikube kubectl -- apply -n clinical-data-sql-db -f 0-pvc.yaml")
+            _clinical_pv = _convert_hostpath_pvs_to_nfs("0-pvc.yaml")
+            cmd(f"{KUBECTL} apply -n clinical-data-sql-db -f {_clinical_pv}")
         else:
             print("  Warning: 0-pvc.yaml not found, skipping PVC creation")
 
@@ -5837,6 +6075,8 @@ if __name__ == '__main__':
     if args.uninstall:
         uninstall_mini_node(config=CONFIG, purge_data=args.purge_data)
         exit(0)
+
+    verify_cluster_reachable()
 
     private_tls_domain = (getattr(CONFIG, "public_domain", "") or "").strip()
     private_tls_apiserver_ip = (getattr(CONFIG, "kubeapiserver_ip", "") or "").strip()
