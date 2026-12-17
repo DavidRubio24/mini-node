@@ -839,11 +839,14 @@ def ensure_orthanc_wrapper_runtime(wrapper_dir: str) -> bool:
 
     server_dir = os.path.join(wrapper_dir, "bundle", "programs", "server")
     package_json = os.path.join(server_dir, "package.json")
-    reify_runtime = os.path.join(server_dir, "node_modules", "@meteorjs", "reify", "lib", "runtime.js")
+    reify_runtime_candidates = (
+        os.path.join(server_dir, "node_modules", "@meteorjs", "reify", "lib", "runtime.js"),
+        os.path.join(server_dir, "node_modules", "@meteorjs", "reify", "lib", "runtime", "index.js"),
+    )
 
     if not os.path.isfile(package_json):
         return False
-    if os.path.isfile(reify_runtime):
+    if any(os.path.isfile(p) for p in reify_runtime_candidates):
         return True
 
     if subprocess.run(["bash", "-lc", "command -v npm >/dev/null 2>&1"], capture_output=True).returncode != 0:
@@ -867,7 +870,7 @@ def ensure_orthanc_wrapper_runtime(wrapper_dir: str) -> bool:
                 print(result.stderr)
             return False
 
-    return os.path.isfile(reify_runtime)
+    return any(os.path.isfile(p) for p in reify_runtime_candidates)
 
 
 def apply_orthanc_wrapper_app_configmap_yaml(orthanc_dir: str, public_domain: str) -> bool:
@@ -5301,7 +5304,7 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
                         "wrapper pod may fail until dependencies are installed manually"
                     )
                 runtime_check_ret = cmd(
-                    "minikube ssh -- 'test -f /var/hostpath-provisioner/orthanc/orthanc-wrapper/bundle/programs/server/node_modules/@meteorjs/reify/lib/runtime.js'",
+                    "minikube ssh -- 'test -f /var/hostpath-provisioner/orthanc/orthanc-wrapper/bundle/programs/server/node_modules/@meteorjs/reify/lib/runtime.js -o -f /var/hostpath-provisioner/orthanc/orthanc-wrapper/bundle/programs/server/node_modules/@meteorjs/reify/lib/runtime/index.js'",
                     exit_on_error=False,
                 )
                 if runtime_check_ret != 0:
@@ -5773,6 +5776,16 @@ def uninstall_mini_node(config=None, purge_data=False):
         "pv-standalone-deployments",
     ]
 
+    print(" Deleting DSWS admission webhooks first so namespace/resource deletion is not blocked...")
+    cmd(
+        f"{KUBECTL} get mutatingwebhookconfiguration -o name 2>/dev/null | grep dsws | xargs -r {KUBECTL} delete",
+        exit_on_error=False,
+    )
+    cmd(
+        f"{KUBECTL} get validatingwebhookconfiguration -o name 2>/dev/null | grep dsws | xargs -r {KUBECTL} delete",
+        exit_on_error=False,
+    )
+
     print(" Step 1/7: uninstalling known Helm releases...")
     for ns in namespaces:
         for rel in helm_releases:
@@ -5875,7 +5888,7 @@ def uninstall_mini_node(config=None, purge_data=False):
 
 FLAVORS = ["local", "federated", "t2-install", "t3-install"]
 
-def install(flavor):
+def install(flavor: str, private_tls_enabled: bool = False):
     global CONFIG
 
     if flavor not in FLAVORS:
@@ -6058,7 +6071,7 @@ def install(flavor):
 
         # Update kid from Keycloak
         print("Updating dataset-service kid from running Keycloak instance...")
-        if update_dataset_service_kid_from_keycloak(CONFIG):
+        if update_dataset_service_kid_from_keycloak(CONFIG, wait_for_rollout=not private_tls_enabled):
             print(" Successfully updated dataset-service kid from Keycloak JWKS")
         else:
             print(" Could not update kid automatically. You may need to do this manually:")
@@ -6230,7 +6243,7 @@ if __name__ == '__main__':
             force_renew=args.force_renew_tls,
         )
 
-    install(flavor)
+    install(flavor, private_tls_enabled=args.private_tls)
 
     ca_cert_path = None
     if args.private_tls:
