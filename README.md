@@ -31,7 +31,7 @@ The following tools must be installed before running the installation:
 1. **Python 3** with dependencies
    ```bash
    sudo apt-get update
-   sudo apt-get -y install python3 python3-pip python3-yaml openssl
+   sudo apt-get -y install python3 python3-pip python3-yaml python3-requests openssl
    ```
 
 2. **Git** (version control)
@@ -112,6 +112,7 @@ Some repositories must be cloned manually before running the installation:
    - `host_path`: must match the host directory mounted into Minikube (see Option A 2nd instruction).
    - `public_domain`: your node's domain (or `"localhost"` for local/tunneled access).
    - `oidc`: replace all `[]` placeholders in `authorization_endpoint`, `jwks_endpoint`, `issuer`, and `redirect_uri` with your `public_domain`.
+   - Service credentials: replace placeholder passwords in `postgres`, `keycloak`, `guacamole.adminPassword`, `guacamole.user_creator_password`, and `orthanc`.
 
    Optional field for user-management jobs talking to kube-apiserver:
    ```yaml
@@ -190,6 +191,16 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 1. **Prepare the environment**
    - Ensure all required software has been installed *(see [Required Software](#required-software) above)*, including `npm` (used for the Orthanc wrapper) and an NGINX Ingress Controller installed in the cluster.
    - Ensure `kubectl` is configured and connected to your target cluster: `kubectl cluster-info`
+   - *Example single-node k3s setup (if starting on a fresh Ubuntu machine without a cluster yet):*
+     ```bash
+     curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--disable=traefik" sh -
+     mkdir -p ~/.kube
+     sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
+     sudo chown $(id -u):$(id -g) ~/.kube/config
+     helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+     helm repo update
+     helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --namespace ingress-nginx --create-namespace
+     ```
    - Ensure all required repositories have been downloaded *(see [Required Repositories](#required-repositories) above)*.
    - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*:
      - `kubeapiserver_ip`: replace the Minikube default (`192.168.49.2:8443`) with your Kubernetes API server endpoint.
