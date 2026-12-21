@@ -5300,8 +5300,7 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
                     )
             else:
                 print(" Ensuring Orthanc wrapper Node/Meteor runtime dependencies are installed...")
-                wrapper_dep_ret = cmd(
-                    "minikube ssh -- '"
+                remote_bootstrap_script = (
                     "WRAPPER_DIR=/var/hostpath-provisioner/orthanc/orthanc-wrapper; "
                     "SERVER_DIR=$WRAPPER_DIR/bundle/programs/server; "
                     "if [ -f \"$SERVER_DIR/package.json\" ]; then "
@@ -5319,7 +5318,10 @@ def install_orthanc(CONFIG, auth_client_secrets=None):
                     "node -e 'require(\"@meteorjs/reify/lib/runtime\"); console.log(\"reify-ok\")'; "
                     "else "
                     "echo \"WARN: $SERVER_DIR/package.json not found, skipping wrapper dependency bootstrap\"; "
-                    "fi'",
+                    "fi"
+                )
+                wrapper_dep_ret = cmd(
+                    f"minikube ssh -- {shlex.quote(remote_bootstrap_script)}",
                     exit_on_error=False,
                 )
                 if wrapper_dep_ret != 0:

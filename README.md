@@ -23,6 +23,10 @@ For deployments using private/internal domains (such as `mininode.internal`) whe
 
 - **Operating System**: Linux (Ubuntu/Debian recommended)
 - **Kubernetes**: Minikube or production Kubernetes cluster
+- **Minimum Hardware** (based on Kubernetes pod resource requests):
+  - `t2-install`: **6 vCPUs** and **6 GiB RAM** (~4.3 vCPUs and ~4 GiB RAM requested by pods)
+  - `local` / `federated`: **10 vCPUs** and **16 GiB RAM** (~8.2 vCPUs and ~12.1 GiB RAM requested by `local` services, including `jobman-service`'s 4 GiB request); **12+ vCPUs / 16+ GiB RAM** recommended if running user desktops or notebooks
+  - **Disk**: at least **40 GiB** free space
 
 ### Required Software
 
@@ -53,12 +57,13 @@ The following tools must be installed before running the installation:
    sudo install minikube-linux-amd64 /usr/local/bin/minikube
    ```
 
-5. For production Kubernetes, ensure **`kubectl`** is installed and your kubeconfig is configured to point to the target cluster:
+5. **`kubectl`** *(used to inspect and manage both Minikube and production Kubernetes clusters)*
    ```bash
-   # Example: install kubectl
    curl -LO "https://dl.k8s.io/release/$(curl -sL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
    sudo install kubectl /usr/local/bin/kubectl
-   # Verify cluster access
+   ```
+   For production Kubernetes, ensure your kubeconfig points to the target cluster and verify access *(for Minikube, run this after `minikube start`)*:
+   ```bash
    kubectl cluster-info
    ```
 
@@ -159,10 +164,10 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
    - Prepare your private copy of the configuration file *(see [Required Configuration Files](#required-configuration-files) above)*.
 
 2. **Start Minikube** with the host data folder mounted
-   Create the directory configured as `host_path` in `config.private.yaml` (e.g., `/home/ubuntu/minikube-data`) and substitute that exact path in `--mount-string`:
+   Create the directory configured as `host_path` in `config.private.yaml` (e.g., `/home/ubuntu/minikube-data`) and substitute that exact path in `--mount-string`. Pass `--cpus=max --memory=max` because `minikube start` otherwise defaults to 2 CPUs / 3072 MB RAM, which is too small for the `local` flavor:
    ```bash
    mkdir -p /home/ubuntu/minikube-data
-   minikube start --mount --mount-string="/home/ubuntu/minikube-data:/var/hostpath-provisioner"
+   minikube start --cpus=max --memory=max --mount --mount-string="/home/ubuntu/minikube-data:/var/hostpath-provisioner"
    ```
 
 3. **Find the best flavour for your installation**
