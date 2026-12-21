@@ -105,6 +105,12 @@ CA_MOUNT_PATH = "/etc/ssl/certs/mininode-ca.crt"
 CA_BUNDLE_MOUNT_PATH = "/etc/ssl/certs/mininode-ca-bundle.crt"
 CA_HASH_ANNOTATION = "mini-node.io/ca-sha256"
 OIDC_CA_HASH_ANNOTATION = "mini-node.io/oidc-ca-sha256"
+MANAGED_BY_ANNOTATION = "mini-node.io/managed-by"
+MANAGED_BY_VALUE = "private-tls"
+PEM_CERT_PATTERN = re.compile(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+    re.DOTALL,
+)
 SYSTEM_CA_BUNDLE_CANDIDATES = (
     Path("/etc/ssl/certs/ca-certificates.crt"),
     Path("/etc/pki/tls/certs/ca-bundle.crt"),
@@ -187,6 +193,106 @@ def leaf_certificate_matches_domain(tls_certificate_path: Path, domain: str) -> 
     return f"DNS:{domain}" in subject_alt_name_text and f"DNS:*.{domain}" in subject_alt_name_text
 
 
+def resolve_config_path(raw_path: str) -> Path:
+    """Expand `~` and resolve relative certificate paths against the repository root."""
+    expanded = Path(raw_path).expanduser()
+    if expanded.is_absolute():
+        return expanded
+    return (REPO_DIR / expanded).resolve()
+
+
+def extract_pem_certificates(pem_text: str) -> list[str]:
+    """Extract all stripped PEM certificate blocks from `pem_text`, preserving order."""
+    return [block.strip() for block in PEM_CERT_PATTERN.findall(pem_text or "")]
+
+
+def validate_existing_ca_file(ca_path: Path) -> Path:
+    """Validate that an existing CA file exists and contains valid PEM X.509 certificate(s)."""
+    if not ca_path.is_file():
+        print(f"Error: Configured CA certificate file not found: {ca_path}", file=sys.stderr)
+        sys.exit(1)
+    pem_blocks = extract_pem_certificates(ca_path.read_text(encoding="utf-8", errors="ignore"))
+    if not pem_blocks:
+        print(f"Error: No PEM certificates found in {ca_path}", file=sys.stderr)
+        sys.exit(1)
+
+    has_ca_extensions = False
+    for index, pem_block in enumerate(pem_blocks):
+        command_result = run(
+            ["openssl", "x509", "-noout", "-text"],
+            input_text=f"{pem_block}\n",
+            check=False,
+        )
+        if command_result.returncode != 0:
+            print(
+                f"Error: Invalid X.509 certificate at index {index} in {ca_path}: "
+                f"{command_result.stderr.strip()}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        certificate_text = command_result.stdout
+        if "CA:TRUE" in certificate_text and "Certificate Sign" in certificate_text:
+            has_ca_extensions = True
+
+    if not has_ca_extensions:
+        print(
+            f"[WARN] No certificate in {ca_path} has both CA:TRUE and keyCertSign; "
+            "strict TLS clients (e.g. Python 3.13+) may reject it.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return ca_path
+
+
+def _sign_leaf_certificate(
+    domain: str,
+    ca_certificate_path: Path,
+    ca_private_key_path: Path,
+    tls_certificate_path: Path,
+    tls_private_key_path: Path,
+) -> None:
+    """Generate and sign a wildcard leaf certificate for `domain` and `*.domain`."""
+    CERTS_DIR.mkdir(parents=True, exist_ok=True)
+    csr_path = CERTS_DIR / "tls.csr"
+    extensions_path = CERTS_DIR / "tls.ext"
+    serial_path = CERTS_DIR / "ca.srl"
+    extensions_path.write_text(
+        "authorityKeyIdentifier=keyid,issuer\n"
+        "basicConstraints=CA:FALSE\n"
+        "keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\n"
+        "subjectAltName = @alt_names\n"
+        "[alt_names]\n"
+        f"DNS.1 = {domain}\n"
+        f"DNS.2 = *.{domain}\n",
+        encoding="utf-8",
+    )
+    try:
+        # openssl req -new -nodes -newkey rsa:2048 -subj "/CN=mininode.internal" -keyout certs.private/tls.key -out certs.private/tls.csr
+        run([
+            "openssl", "req", "-new", "-nodes",
+            "-newkey", "rsa:2048",
+            "-subj", f"/CN={domain}",
+            "-keyout", str(tls_private_key_path),
+            "-out", str(csr_path),
+        ])
+        # Always store the OpenSSL serial file in CERTS_DIR so signing with an external read-only CA works.
+        run([
+            "openssl", "x509", "-req",
+            "-in", str(csr_path),
+            "-CA", str(ca_certificate_path),
+            "-CAkey", str(ca_private_key_path),
+            "-CAserial", str(serial_path),
+            "-CAcreateserial",
+            "-out", str(tls_certificate_path),
+            "-days", "825",
+            "-sha256",
+            "-extfile", str(extensions_path),
+        ])
+    finally:
+        csr_path.unlink(missing_ok=True)
+        extensions_path.unlink(missing_ok=True)
+
+
 def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path, Path]:
     """Create or reuse a local Root CA and wildcard leaf certificate for `domain`.
 
@@ -233,49 +339,105 @@ def ensure_pki(domain: str, force_renew: bool = False) -> tuple[Path, Path, Path
     )
     if ca_regenerated or leaf_missing_or_mismatched:
         print(f"[INFO] Generating TLS certificate for {domain}...", flush=True)
-        csr_path = CERTS_DIR / "tls.csr"
-        extensions_path = CERTS_DIR / "tls.ext"
-        extensions_path.write_text(
-            "authorityKeyIdentifier=keyid,issuer\n"
-            "basicConstraints=CA:FALSE\n"
-            "keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\n"
-            "subjectAltName = @alt_names\n"
-            "[alt_names]\n"
-            f"DNS.1 = {domain}\n"
-            f"DNS.2 = *.{domain}\n",
-            encoding="utf-8",
+        _sign_leaf_certificate(
+            domain,
+            ca_certificate_path,
+            ca_private_key_path,
+            tls_certificate_path,
+            tls_private_key_path,
         )
-        # openssl req -new -nodes -newkey rsa:2048 -subj "/CN=mininode.internal" -keyout certs.private/tls.key -out certs.private/tls.csr    # replace mininode.internal with the configured domain
-        run([
-            "openssl", "req", "-new", "-nodes",
-            "-newkey", "rsa:2048",
-            "-subj", f"/CN={domain}",
-            "-keyout", str(tls_private_key_path),
-            "-out", str(csr_path),
-        ])
-        # openssl x509 -req -in certs.private/tls.csr -CA certs.private/ca.crt -CAkey certs.private/ca.key -CAcreateserial -out certs.private/tls.crt -days 825 -sha256 -extfile certs.private/tls.ext
-        run([
-            "openssl", "x509", "-req",
-            "-in", str(csr_path),
-            "-CA", str(ca_certificate_path),
-            "-CAkey", str(ca_private_key_path),
-            "-CAcreateserial",
-            "-out", str(tls_certificate_path),
-            "-days", "825",
-            "-sha256",
-            "-extfile", str(extensions_path),
-        ])
-        csr_path.unlink(missing_ok=True)
-        extensions_path.unlink(missing_ok=True)
 
     return ca_certificate_path, ca_private_key_path, tls_certificate_path, tls_private_key_path
 
 
+def resolve_pki(
+    domain: str,
+    tls_config=None,
+    force_renew: bool = False,
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Resolve CA and leaf certificate paths for local-CA, existing-CA, or ACME modes.
+
+    Never overwrites user-supplied CA or leaf certificate files.
+    Returns `(ca_certificate_path, tls_certificate_path, tls_private_key_path)`.
+    """
+    if tls_config is None or (
+        not tls_config.ca_cert_path
+        and not tls_config.tls_cert_path
+        and not tls_config.acme_enabled
+    ):
+        ca_crt, _, tls_crt, tls_key = ensure_pki(domain, force_renew=force_renew)
+        return ca_crt, tls_crt, tls_key
+
+    # Case: ACME server manages leaf certificates via cert-manager.
+    if tls_config.acme_enabled:
+        ca_crt = None
+        if tls_config.ca_cert_path:
+            ca_crt = validate_existing_ca_file(resolve_config_path(tls_config.ca_cert_path))
+        return ca_crt, None, None
+
+    # Case: Pre-issued leaf certificate and key (optional existing CA for trust).
+    if tls_config.tls_cert_path:
+        ca_crt = None
+        if tls_config.ca_cert_path:
+            ca_crt = validate_existing_ca_file(resolve_config_path(tls_config.ca_cert_path))
+        tls_crt = resolve_config_path(tls_config.tls_cert_path)
+        tls_key = resolve_config_path(tls_config.tls_key_path)
+        if not tls_crt.is_file() or tls_crt.stat().st_size == 0:
+            print(f"Error: Configured TLS certificate file not found or empty: {tls_crt}", file=sys.stderr)
+            sys.exit(1)
+        if not tls_key.is_file() or tls_key.stat().st_size == 0:
+            print(f"Error: Configured TLS private key file not found or empty: {tls_key}", file=sys.stderr)
+            sys.exit(1)
+        if force_renew:
+            print("[INFO] Using external CA/leaf certificate files; --force-renew-tls will not overwrite them.", flush=True)
+        if not leaf_certificate_matches_domain(tls_crt, domain):
+            print(
+                f"[WARN] Configured TLS certificate ({tls_crt}) may not cover '{domain}' and '*.{domain}'.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return ca_crt, tls_crt, tls_key
+
+    # Case: Existing CA certificate + CA private key signs local wildcard leaf certs in CERTS_DIR.
+    ca_crt = validate_existing_ca_file(resolve_config_path(tls_config.ca_cert_path))
+    ca_key = resolve_config_path(tls_config.ca_key_path)
+    if not ca_key.is_file() or ca_key.stat().st_size == 0:
+        print(f"Error: Configured CA private key file not found or empty: {ca_key}", file=sys.stderr)
+        sys.exit(1)
+
+    CERTS_DIR.mkdir(parents=True, exist_ok=True)
+    tls_crt = CERTS_DIR / "tls.crt"
+    tls_key = CERTS_DIR / "tls.key"
+    leaf_missing_or_mismatched = (
+        not tls_key.exists()
+        or not tls_crt.exists()
+        or not leaf_certificate_matches_domain(tls_crt, domain)
+    )
+    if force_renew or leaf_missing_or_mismatched:
+        print(f"[INFO] Signing TLS certificate for {domain} using existing CA ({ca_crt})...", flush=True)
+        _sign_leaf_certificate(domain, ca_crt, ca_key, tls_crt, tls_key)
+    return ca_crt, tls_crt, tls_key
+
+
 def install_host_trust_store(ca_certificate_path: Path) -> None:
-    """Install the Root CA into the Ubuntu/Debian system CA trust bundle."""
-    print("[INFO] Installing Root CA in the host trust store (sudo may prompt)...", flush=True)
-    # sudo cp certs.private/ca.crt /usr/local/share/ca-certificates/mininode-ca.crt
-    run(["sudo", "cp", str(ca_certificate_path), str(CA_SYSTEM_PATH)])
+    """Install one or more CA certificates from `ca_certificate_path` into the Ubuntu/Debian trust bundle."""
+    print("[INFO] Installing CA certificate(s) in the host trust store (sudo may prompt)...", flush=True)
+    pem_blocks = extract_pem_certificates(ca_certificate_path.read_text(encoding="utf-8", errors="ignore"))
+    if not pem_blocks:
+        print(f"Error: No PEM certificates found in {ca_certificate_path}", file=sys.stderr)
+        sys.exit(1)
+
+    # Clean up any extra chain certificate files left by a previous chain with more entries.
+    run(["sudo", "sh", "-c", "rm -f /usr/local/share/ca-certificates/mininode-ca-*.crt"])
+
+    for index, pem_block in enumerate(pem_blocks):
+        target_path = (
+            CA_SYSTEM_PATH
+            if index == 0
+            else CA_SYSTEM_PATH.with_name(f"mininode-ca-{index}.crt")
+        )
+        run(["sudo", "tee", str(target_path)], input_text=f"{pem_block}\n")
+
     # sudo update-ca-certificates
     run(["sudo", "update-ca-certificates"])
 
@@ -346,15 +508,19 @@ def prepare_manifest_for_apply(resource: dict) -> dict:
 
 
 def build_ca_bundle(ca_certificate_path: Path) -> str:
-    """Combine the host system CA bundle with `ca.crt` so both public and private CAs are trusted."""
-    ca_certificate_text = ca_certificate_path.read_text(encoding="utf-8").strip()
+    """Combine the host system CA bundle with all certificates in `ca_certificate_path`."""
+    ca_certs = extract_pem_certificates(ca_certificate_path.read_text(encoding="utf-8", errors="ignore"))
+    if not ca_certs:
+        return f"{ca_certificate_path.read_text(encoding='utf-8').strip()}\n"
     for candidate_path in SYSTEM_CA_BUNDLE_CANDIDATES:
         if candidate_path.is_file():
             system_bundle_text = candidate_path.read_text(encoding="utf-8", errors="ignore").strip()
-            if ca_certificate_text in system_bundle_text:
+            existing_certs = set(extract_pem_certificates(system_bundle_text))
+            missing_certs = [cert for cert in ca_certs if cert not in existing_certs]
+            if not missing_certs:
                 return f"{system_bundle_text}\n"
-            return f"{system_bundle_text}\n{ca_certificate_text}\n"
-    return f"{ca_certificate_text}\n"
+            return f"{system_bundle_text}\n" + "\n".join(missing_certs) + "\n"
+    return "\n".join(ca_certs) + "\n"
 
 
 def set_pod_template_ca_annotation(pod_template: dict, ca_sha256: str) -> None:
@@ -688,12 +854,291 @@ def apply_tls_secrets_and_ingresses(tls_certificate_path: Path, tls_private_key_
             secret_object = {
                 "apiVersion": "v1",
                 "kind": "Secret",
-                "metadata": {"name": secret_name, "namespace": namespace},
+                "metadata": {
+                    "name": secret_name,
+                    "namespace": namespace,
+                    "annotations": {MANAGED_BY_ANNOTATION: MANAGED_BY_VALUE},
+                },
                 "type": "kubernetes.io/tls",
                 "data": {"tls.crt": certificate_base64, "tls.key": private_key_base64},
             }
             # Shell equivalent: kubectl apply -f - < tls-secret.json
             run_kubectl(["apply", "-f", "-"], input_text=json.dumps(secret_object), check=False)
+
+
+def cert_manager_is_installed() -> bool:
+    """Return True if cert-manager CRDs (`ClusterIssuer`) are installed in the cluster."""
+    return run_kubectl(["get", "crd", "clusterissuers.cert-manager.io"], check=False).returncode == 0
+
+
+def _delete_cert_manager_children(namespace: str, cert_name: str) -> None:
+    """Delete CertificateRequest, Order, and Challenge objects belonging to `cert_name`."""
+    for resource_kind in (
+        "certificaterequest.cert-manager.io",
+        "order.acme.cert-manager.io",
+        "challenge.acme.cert-manager.io",
+    ):
+        resource_result = run_kubectl(["get", resource_kind, "-n", namespace, "-o", "json"], check=False)
+        if resource_result.returncode != 0:
+            continue
+        for item in json.loads(resource_result.stdout).get("items", []):
+            item_name = item.get("metadata", {}).get("name", "")
+            if item_name.startswith(cert_name):
+                run_kubectl(
+                    ["delete", resource_kind, item_name, "-n", namespace, "--ignore-not-found=true"],
+                    check=False,
+                )
+
+
+def configure_acme_cluster_issuer(
+    acme_config,
+    ca_certificate_path: Path | None,
+    default_email: str = "",
+    use_gateway_api: bool = False,
+) -> str:
+    """Create or update a cert-manager `ClusterIssuer` for a custom ACME server and return its name."""
+    issuer_name = acme_config.effective_issuer_name
+    if not cert_manager_is_installed():
+        print(
+            "Error: cert-manager CRDs are not installed in the cluster. "
+            "Install cert-manager before using `private_tls.acme`.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if not acme_config.server:
+        check_result = run_kubectl(["get", "clusterissuer", issuer_name], check=False)
+        if check_result.returncode != 0:
+            print(
+                f"[WARN] Pre-existing ClusterIssuer '{issuer_name}' was not found yet; "
+                "ensure it is created so cert-manager can issue certificates.",
+                flush=True,
+            )
+        else:
+            print(f"[INFO] Using existing ClusterIssuer '{issuer_name}' for ACME certificates...", flush=True)
+        return issuer_name
+
+    print(f"[INFO] Configuring ACME ClusterIssuer '{issuer_name}' ({acme_config.server})...", flush=True)
+
+    if acme_config.eab_key_id and acme_config.eab_hmac_key:
+        eab_secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": f"{issuer_name}-eab",
+                "namespace": "cert-manager",
+            },
+            "type": "Opaque",
+            "data": {
+                "secret": base64.b64encode(acme_config.eab_hmac_key.encode("utf-8")).decode("ascii"),
+            },
+        }
+        run_kubectl(["apply", "-f", "-"], input_text=json.dumps(eab_secret))
+
+    acme_spec: dict = {
+        "server": acme_config.server,
+        "privateKeySecretRef": {"name": f"{issuer_name}-account-key"},
+    }
+    email = acme_config.email or (default_email or "").strip()
+    if email:
+        acme_spec["email"] = email
+
+    if acme_config.skip_tls_verify:
+        acme_spec["skipTLSVerify"] = True
+    elif not acme_config.use_system_ca:
+        bundle_path = (
+            validate_existing_ca_file(resolve_config_path(acme_config.ca_bundle_path))
+            if acme_config.ca_bundle_path
+            else ca_certificate_path
+        )
+        if bundle_path is not None:
+            acme_spec["caBundle"] = base64.b64encode(bundle_path.read_bytes()).decode("ascii")
+
+    if acme_config.eab_key_id:
+        eab_spec: dict = {
+            "keyID": acme_config.eab_key_id,
+            "keySecretRef": {"name": f"{issuer_name}-eab", "key": "secret"},
+        }
+        if acme_config.eab_key_algorithm:
+            eab_spec["keyAlgorithm"] = acme_config.eab_key_algorithm
+        acme_spec["externalAccountBinding"] = eab_spec
+
+    if use_gateway_api and not acme_config.ingress_class:
+        acme_spec["solvers"] = [{
+            "http01": {
+                "gatewayHTTPRoute": {
+                    "parentRefs": [{
+                        "name": "main-gateway",
+                        "namespace": "default",
+                        "kind": "Gateway",
+                    }],
+                },
+            },
+        }]
+    else:
+        acme_spec["solvers"] = [{
+            "http01": {
+                "ingress": {
+                    "ingressClassName": acme_config.ingress_class or "nginx",
+                },
+            },
+        }]
+
+    issuer_manifest = {
+        "apiVersion": "cert-manager.io/v1",
+        "kind": "ClusterIssuer",
+        "metadata": {"name": issuer_name},
+        "spec": {"acme": acme_spec},
+    }
+    run_kubectl(["apply", "-f", "-"], input_text=json.dumps(issuer_manifest))
+
+    last_message = ""
+    for _ in range(15):
+        status_result = run_kubectl(["get", "clusterissuer", issuer_name, "-o", "json"], check=False)
+        if status_result.returncode == 0:
+            conditions = json.loads(status_result.stdout).get("status", {}).get("conditions", [])
+            ready_condition = next((c for c in conditions if c.get("type") == "Ready"), None)
+            if ready_condition:
+                last_message = ready_condition.get("message", "")
+                if ready_condition.get("status") == "True":
+                    print(f"[OK] ACME ClusterIssuer '{issuer_name}' is Ready.", flush=True)
+                    return issuer_name
+        time.sleep(3)
+
+    detail = f": {last_message}" if last_message else ""
+    print(f"[WARN] ClusterIssuer '{issuer_name}' is not Ready yet{detail}", flush=True)
+    return issuer_name
+
+
+def configure_acme_ingresses_and_certificates(
+    issuer_name: str,
+    domain: str,
+    force_renew: bool = False,
+) -> None:
+    """Point TLS Ingresses and standalone Certificates at `issuer_name` and wait for issuance."""
+    print(f"[INFO] Configuring TLS Ingresses and Certificates to use ClusterIssuer '{issuer_name}'...", flush=True)
+    target_domains = {domain, f"*.{domain}"}
+
+    namespaces_result = run_kubectl(["get", "namespaces", "-o", "json"])
+    namespaces = [item["metadata"]["name"] for item in json.loads(namespaces_result.stdout).get("items", [])]
+    had_tls_targets = False
+
+    for namespace in namespaces:
+        secret_names: set[str] = set()
+        ingress_result = run_kubectl(["get", "ingress", "-n", namespace, "-o", "json"], check=False)
+        if ingress_result.returncode == 0:
+            for ingress in json.loads(ingress_result.stdout).get("items", []):
+                tls_entries = ingress.get("spec", {}).get("tls", [])
+                if not tls_entries:
+                    continue
+                had_tls_targets = True
+                for tls_entry in tls_entries:
+                    if tls_entry.get("secretName"):
+                        secret_names.add(tls_entry["secretName"])
+                annotations = ingress.setdefault("metadata", {}).setdefault("annotations", {})
+                if annotations.get("cert-manager.io/cluster-issuer") != issuer_name:
+                    annotations["cert-manager.io/cluster-issuer"] = issuer_name
+                    run_kubectl(
+                        ["apply", "-f", "-"],
+                        input_text=json.dumps(prepare_manifest_for_apply(ingress)),
+                        check=False,
+                    )
+
+        for secret_name in secret_names:
+            secret_result = run_kubectl(["get", "secret", secret_name, "-n", namespace, "-o", "json"], check=False)
+            if secret_result.returncode != 0:
+                continue
+            secret_annotations = json.loads(secret_result.stdout).get("metadata", {}).get("annotations", {})
+            if (
+                force_renew
+                or secret_annotations.get(MANAGED_BY_ANNOTATION) == MANAGED_BY_VALUE
+                or secret_annotations.get("cert-manager.io/issuer-name") != issuer_name
+            ):
+                run_kubectl(["delete", "secret", secret_name, "-n", namespace, "--ignore-not-found=true"], check=False)
+
+        certs_result = run_kubectl(["get", "certificate.cert-manager.io", "-n", namespace, "-o", "json"], check=False)
+        if certs_result.returncode != 0:
+            continue
+        for certificate in json.loads(certs_result.stdout).get("items", []):
+            metadata = certificate.get("metadata", {})
+            cert_name = metadata.get("name", "")
+            spec = certificate.get("spec", {})
+            cert_secret = spec.get("secretName", "")
+            cert_domains = set(spec.get("dnsNames", []))
+            if cert_secret not in secret_names and not (cert_domains & target_domains):
+                continue
+            had_tls_targets = True
+
+            current_issuer = spec.get("issuerRef", {}).get("name", "")
+            owned_by_ingress = any(
+                ref.get("kind") == "Ingress" for ref in metadata.get("ownerReferences", [])
+            )
+
+            if owned_by_ingress:
+                if current_issuer != issuer_name or force_renew:
+                    run_kubectl(
+                        ["delete", "certificate.cert-manager.io", cert_name, "-n", namespace, "--ignore-not-found=true"],
+                        check=False,
+                    )
+                    _delete_cert_manager_children(namespace, cert_name)
+            else:
+                if current_issuer != issuer_name:
+                    spec["issuerRef"] = {"name": issuer_name, "kind": "ClusterIssuer"}
+                    run_kubectl(
+                        ["apply", "-f", "-"],
+                        input_text=json.dumps(prepare_manifest_for_apply(certificate)),
+                        check=False,
+                    )
+                    _delete_cert_manager_children(namespace, cert_name)
+                if force_renew:
+                    if cert_secret and cert_secret not in secret_names:
+                        run_kubectl(
+                            ["delete", "secret", cert_secret, "-n", namespace, "--ignore-not-found=true"],
+                            check=False,
+                        )
+                    _delete_cert_manager_children(namespace, cert_name)
+
+    # Wait up to 120s for all Certificates using this ClusterIssuer to report Ready=True.
+    wait_start = time.time()
+    ingress_shim_grace_deadline = wait_start + 20
+    deadline = wait_start + 120
+    not_ready: list[str] = []
+    while True:
+        all_certs_result = run_kubectl(["get", "certificate.cert-manager.io", "-A", "-o", "json"], check=False)
+        if all_certs_result.returncode != 0:
+            break
+        managed_certs = [
+            cert for cert in json.loads(all_certs_result.stdout).get("items", [])
+            if cert.get("spec", {}).get("issuerRef", {}).get("name") == issuer_name
+        ]
+        if not managed_certs:
+            if had_tls_targets and time.time() < ingress_shim_grace_deadline:
+                time.sleep(2)
+                continue
+            return
+        not_ready = []
+        for cert in managed_certs:
+            ns = cert.get("metadata", {}).get("namespace", "")
+            name = cert.get("metadata", {}).get("name", "")
+            conditions = cert.get("status", {}).get("conditions", [])
+            ready_cond = next((c for c in conditions if c.get("type") == "Ready"), None)
+            if not ready_cond or ready_cond.get("status") != "True":
+                msg = ready_cond.get("message", "pending") if ready_cond else "pending"
+                not_ready.append(f"{ns}/{name} ({msg})")
+        if not not_ready:
+            print(f"[OK] All {len(managed_certs)} ACME Certificate(s) are Ready.", flush=True)
+            return
+        if time.time() >= deadline:
+            break
+        time.sleep(5)
+
+    if not_ready:
+        print(
+            "[WARN] Some ACME Certificate(s) are not Ready yet: "
+            + "; ".join(not_ready)
+            + ". Inspect with: kubectl describe certificate,order,challenge -A",
+            flush=True,
+        )
 
 
 def ensure_ca_configmap(namespace: str, ca_certificate_path: Path) -> None:
@@ -822,12 +1267,34 @@ def patch_guacamole_java_ca(ca_certificate_path: Path, ca_sha256: str) -> None:
             "image": guacamole_container["image"],
             "command": ["/bin/sh", "-c"],
             "args": [
+                "set -e; "
                 "SRC=$(find /opt/java/openjdk/jre/lib/security /opt/java /usr/lib/jvm -name cacerts 2>/dev/null | head -n 1); "
-                "test -n \"$SRC\" && "
-                "cp \"$SRC\" /cacerts-out/cacerts && "
-                "keytool -delete -noprompt -alias mininode-ca -keystore /cacerts-out/cacerts -storepass changeit 2>/dev/null || true; "
-                "keytool -importcert -noprompt -trustcacerts -alias mininode-ca "
-                "-file /ca/ca.crt -keystore /cacerts-out/cacerts -storepass changeit"
+                "test -n \"$SRC\"; "
+                "cp \"$SRC\" /cacerts-out/cacerts; "
+                "for ALIAS in $(keytool -list -keystore /cacerts-out/cacerts -storepass changeit 2>/dev/null "
+                "| sed -n 's/^\\(mininode-ca\\),.*/\\1/p; s/^\\(mininode-ca-[0-9][0-9]*\\),.*/\\1/p'); do "
+                "keytool -delete -noprompt -alias \"$ALIAS\" -keystore /cacerts-out/cacerts -storepass changeit 2>/dev/null || true; "
+                "done; "
+                "rm -rf /tmp/mininode-ca-certs && mkdir -p /tmp/mininode-ca-certs; "
+                "IDX=0; IN_CERT=0; OUT=\"\"; "
+                "while IFS= read -r LINE || [ -n \"$LINE\" ]; do "
+                "LINE=$(printf '%s' \"$LINE\" | tr -d '\\r'); "
+                "case \"$LINE\" in "
+                "\"-----BEGIN CERTIFICATE-----\") "
+                "IN_CERT=1; OUT=\"/tmp/mininode-ca-certs/ca-${IDX}.crt\"; printf '%s\\n' \"$LINE\" > \"$OUT\";; "
+                "\"-----END CERTIFICATE-----\") "
+                "if [ \"$IN_CERT\" -eq 1 ]; then printf '%s\\n' \"$LINE\" >> \"$OUT\"; IN_CERT=0; IDX=$((IDX + 1)); fi;; "
+                "*) if [ \"$IN_CERT\" -eq 1 ]; then printf '%s\\n' \"$LINE\" >> \"$OUT\"; fi;; "
+                "esac; "
+                "done < /ca/ca.crt; "
+                "test \"$IDX\" -gt 0; "
+                "I=0; "
+                "while [ \"$I\" -lt \"$IDX\" ]; do "
+                "if [ \"$I\" -eq 0 ]; then ALIAS=\"mininode-ca\"; else ALIAS=\"mininode-ca-${I}\"; fi; "
+                "keytool -importcert -noprompt -trustcacerts -alias \"$ALIAS\" "
+                "-file \"/tmp/mininode-ca-certs/ca-${I}.crt\" -keystore /cacerts-out/cacerts -storepass changeit; "
+                "I=$((I + 1)); "
+                "done"
             ],
             "volumeMounts": [
                 {"name": "mininode-ca", "mountPath": "/ca/ca.crt", "subPath": "ca.crt"},
@@ -1081,8 +1548,9 @@ def prepare_private_tls(
     kubeapiserver_ip: str = "",
     is_minikube: bool = True,
     force_renew: bool = False,
-) -> Path:
-    """Create private PKI and configure host/Minikube trust and DNS before `install(flavor)`."""
+    tls_config=None,
+) -> Path | None:
+    """Resolve or create PKI and configure host/Minikube CA trust and DNS before `install(flavor)`."""
     normalized_domain = (domain or "").strip()
     if not normalized_domain:
         print("Error: `public_domain` is empty in configuration file.", file=sys.stderr)
@@ -1094,13 +1562,24 @@ def prepare_private_tls(
     cluster_ip = get_cluster_ip(kubeapiserver_ip, is_minikube)
     print(f"[INFO] Preparing private TLS for {normalized_domain} at {cluster_ip}...", flush=True)
 
-    ca_certificate_path, _, _, _ = ensure_pki(normalized_domain, force_renew=force_renew)
-    install_host_trust_store(ca_certificate_path)
-    update_host_etc_hosts(cluster_ip, normalized_domain)
-    if is_minikube:
-        update_minikube_etc_hosts(cluster_ip, normalized_domain)
+    ca_certificate_path, _, _ = resolve_pki(
+        normalized_domain,
+        tls_config=tls_config,
+        force_renew=force_renew,
+    )
+    if ca_certificate_path is not None:
+        install_host_trust_store(ca_certificate_path)
 
-    print(f"[OK] Prepared private PKI for '{normalized_domain}' ({cluster_ip}) in {CERTS_DIR}", flush=True)
+    manage_dns = getattr(tls_config, "manage_dns", True) if tls_config is not None else True
+    if manage_dns:
+        update_host_etc_hosts(cluster_ip, normalized_domain)
+        if is_minikube:
+            update_minikube_etc_hosts(cluster_ip, normalized_domain)
+
+    if ca_certificate_path is not None:
+        print(f"[OK] Prepared private TLS for '{normalized_domain}' ({cluster_ip}) using CA {ca_certificate_path}", flush=True)
+    else:
+        print(f"[OK] Prepared ACME TLS configuration for '{normalized_domain}' ({cluster_ip}) using system CAs", flush=True)
     return ca_certificate_path
 
 
@@ -1109,8 +1588,12 @@ def configure_cluster_private_tls(
     kubeapiserver_ip: str = "",
     is_minikube: bool = True,
     force_renew: bool = False,
-) -> Path:
-    """Configure OIDC CA, CoreDNS, Ingress TLS Secrets, and workload CA trust after `install(flavor)`."""
+    tls_config=None,
+    default_email: str = "",
+    use_gateway_api: bool = False,
+    force_renew_acme: bool = False,
+) -> Path | None:
+    """Configure OIDC CA, CoreDNS, Ingress TLS (static or ACME), and workload CA trust after `install(flavor)`."""
     normalized_domain = (domain or "").strip()
     if not normalized_domain:
         print("Error: `public_domain` is empty in configuration file.", file=sys.stderr)
@@ -1122,47 +1605,78 @@ def configure_cluster_private_tls(
     configure_kubectl_prefix(is_minikube)
     cluster_ip = get_cluster_ip(kubeapiserver_ip, is_minikube)
 
-    ca_certificate_path, _, tls_certificate_path, tls_private_key_path = ensure_pki(
+    ca_certificate_path, tls_certificate_path, tls_private_key_path = resolve_pki(
         normalized_domain,
+        tls_config=tls_config,
         force_renew=force_renew,
     )
-    ca_sha256 = hashlib.sha256(ca_certificate_path.read_bytes()).hexdigest()
+    ca_sha256 = (
+        hashlib.sha256(ca_certificate_path.read_bytes()).hexdigest()
+        if ca_certificate_path is not None
+        else None
+    )
     print(f"[INFO] Applying private TLS configuration for {normalized_domain}...", flush=True)
 
-    if is_minikube:
-        configure_minikube_apiserver_oidc_ca(ca_certificate_path, ca_sha256)
+    if ca_certificate_path is not None and ca_sha256 is not None:
+        if is_minikube:
+            configure_minikube_apiserver_oidc_ca(ca_certificate_path, ca_sha256)
+        else:
+            print(
+                f"[INFO] Production --k8s mode: copy {ca_certificate_path} to your control-plane nodes "
+                "and pass --oidc-ca-file=/etc/kubernetes/pki/oidc-ca.crt to kube-apiserver.",
+                flush=True,
+            )
+
+    manage_dns = getattr(tls_config, "manage_dns", True) if tls_config is not None else True
+    if manage_dns:
+        configure_coredns_hosts(cluster_ip, normalized_domain)
+
+    if tls_config is not None and tls_config.acme_enabled:
+        issuer_name = configure_acme_cluster_issuer(
+            tls_config.acme,
+            ca_certificate_path,
+            default_email=default_email,
+            use_gateway_api=use_gateway_api,
+        )
+        configure_acme_ingresses_and_certificates(
+            issuer_name,
+            normalized_domain,
+            force_renew=(force_renew or force_renew_acme),
+        )
     else:
+        apply_tls_secrets_and_ingresses(tls_certificate_path, tls_private_key_path, normalized_domain)
+
+    if ca_certificate_path is not None and ca_sha256 is not None:
+        updated_sync_cronjobs = patch_kubeapps_apprepository_templates(ca_certificate_path, ca_sha256)
+
+        namespaces_to_wait = []
+        for namespace, deployments in ENV_CA_WORKLOADS.items():
+            if not namespace_exists(namespace):
+                continue
+            print(f"[INFO] Configuring workload CA trust in {namespace}...", flush=True)
+            ensure_ca_configmap(namespace, ca_certificate_path)
+            for deployment_name in deployments:
+                if patch_deployment_env_ca(namespace, deployment_name, ca_sha256):
+                    namespaces_to_wait.append((namespace, deployment_name))
+
+        for namespace, deployment_name in namespaces_to_wait:
+            print(f"[INFO] Waiting for {namespace}/{deployment_name} to roll out...", flush=True)
+            run_kubectl(["rollout", "status", f"deployment/{deployment_name}", "-n", namespace, "--timeout=180s"], check=False)
+
+        patch_guacamole_java_ca(ca_certificate_path, ca_sha256)
+        patch_dss_job_templates()
+        run_kubeapps_asset_sync(updated_sync_cronjobs)
+
+        print(f"[OK] Configured cluster TLS and CA trust stores for '{normalized_domain}'", flush=True)
         print(
-            f"[INFO] Production --k8s mode: copy {ca_certificate_path} to your control-plane nodes "
-            "and pass --oidc-ca-file=/etc/kubernetes/pki/oidc-ca.crt to kube-apiserver.",
+            f"[INFO] Browser setup: import {ca_certificate_path} into your browser's Authorities store to avoid TLS warnings.",
             flush=True,
         )
-
-    configure_coredns_hosts(cluster_ip, normalized_domain)
-    apply_tls_secrets_and_ingresses(tls_certificate_path, tls_private_key_path, normalized_domain)
-    updated_sync_cronjobs = patch_kubeapps_apprepository_templates(ca_certificate_path, ca_sha256)
-
-    namespaces_to_wait = []
-    for namespace, deployments in ENV_CA_WORKLOADS.items():
-        if not namespace_exists(namespace):
-            continue
-        print(f"[INFO] Configuring workload CA trust in {namespace}...", flush=True)
-        ensure_ca_configmap(namespace, ca_certificate_path)
-        for deployment_name in deployments:
-            if patch_deployment_env_ca(namespace, deployment_name, ca_sha256):
-                namespaces_to_wait.append((namespace, deployment_name))
-
-    for namespace, deployment_name in namespaces_to_wait:
-        print(f"[INFO] Waiting for {namespace}/{deployment_name} to roll out...", flush=True)
-        run_kubectl(["rollout", "status", f"deployment/{deployment_name}", "-n", namespace, "--timeout=180s"], check=False)
-
-    patch_guacamole_java_ca(ca_certificate_path, ca_sha256)
-    patch_dss_job_templates()
-    run_kubeapps_asset_sync(updated_sync_cronjobs)
-
-    print(f"[OK] Configured cluster TLS and CA trust stores for '{normalized_domain}'", flush=True)
-    print(
-        f"[INFO] Browser setup: import {ca_certificate_path} into your browser's Authorities store to avoid TLS warnings.",
-        flush=True,
-    )
+    else:
+        print(
+            "[INFO] private_tls.ca_cert_path is not set: skipped host/pod CA trust injection. "
+            "If this ACME server issues certificates from an untrusted/private CA, set private_tls.ca_cert_path.",
+            flush=True,
+        )
+        print(f"[OK] Configured ACME cluster TLS for '{normalized_domain}'", flush=True)
     return ca_certificate_path

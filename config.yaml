@@ -78,6 +78,37 @@ letsencrypt:
   email: "admin@i3m.upv.es"
   use_staging: false
 
+# Optional: Existing organizational CA and/or custom ACME server (used with --private-tls / --private-tls-only).
+# Omit this section to generate a local Root CA and wildcard leaf certificate in certs.private/.
+#private_tls:
+#  # Path to an existing Root CA (or PEM chain containing intermediate + root CAs).
+#  # Relative paths are resolved from the repository root; '~' is expanded.
+#  ca_cert_path: "/path/to/ca-chain.pem"
+#
+#  # Set to false if your DNS already resolves public_domain (skips /etc/hosts and CoreDNS edits).
+#  manage_dns: true
+#
+#  # Choose ONE leaf certificate strategy:
+#  # 1) Custom ACME server via cert-manager (recommended for automatic renewal):
+#  acme:
+#    server: "https://acme.example.internal/directory"
+#    email: "admin@example.internal"   # Falls back to letsencrypt.email if omitted
+#    #issuer_name: "mininode-acme"     # Optional; set without 'server' to reuse a pre-existing ClusterIssuer
+#    #ingress_class: "nginx"           # Optional; defaults to "nginx" (or Gateway API when use_gateway_api: true)
+#    #ca_bundle_path: ""               # Optional; defaults to ca_cert_path for verifying the ACME server TLS cert
+#    #use_system_ca: false             # Optional; trust ACME server using system CAs instead of ca_cert_path
+#    #skip_tls_verify: false           # Optional; insecure, mutually exclusive with ca_bundle_path / use_system_ca
+#    #eab_key_id: ""                   # Optional; External Account Binding (EAB) key ID
+#    #eab_hmac_key: ""                 # Optional; base64url-encoded EAB HMAC key
+#    #eab_key_algorithm: "HS256"       # Optional; EAB MAC algorithm (requires eab_key_id and eab_hmac_key)
+#
+#  # 2) Pre-issued leaf certificate and key (no ca_key_path or acme needed):
+#  #tls_cert_path: "/path/to/fullchain.pem"
+#  #tls_key_path: "/path/to/privkey.pem"
+#
+#  # 3) Sign local wildcard leaf certificates in certs.private/ using your existing CA key:
+#  #ca_key_path: "/path/to/ca.key"
+
 guacamole:
   hostname: "postgresql"
   port: "5432"

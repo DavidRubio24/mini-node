@@ -15,7 +15,7 @@ The installation script (`install.py`) automates the deployment of:
 - DSWS Operator (workspace management)
 - cert-manager (SSL certificate management)
 
-For deployments using private/internal domains (such as `mininode.internal`) where Let's Encrypt cannot issue public certificates, pass `--private-tls` to `install.py` (implemented in `private_tls.py`) to automate local Root CA creation, wildcard certificate generation, DNS resolution, and cluster-wide CA trust store injection.
+For deployments using private/internal domains (such as `mininode.internal`) where Let's Encrypt cannot issue public certificates, pass `--private-tls` to `install.py` (implemented in `private_tls.py`) to configure cluster-wide CA trust and TLS certificates using either a generated local Root CA, your existing organizational CA (with optional pre-issued leaf certs or CA key), or a custom ACME server via `cert-manager`.
 
 ## Prerequisites
 
@@ -229,10 +229,10 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
      - `--oidc-username-prefix=oidc:`
      - `--oidc-groups-claim=groups`
      - `--oidc-groups-prefix=oidc:`
-     - *(Private TLS only)* `--oidc-ca-file=/etc/rancher/k3s/oidc-ca.crt` (or `/etc/kubernetes/pki/oidc-ca.crt` on `kubeadm`) after copying `certs.private/ca.crt` to the control-plane node(s).
+     - *(Private TLS with a private/existing CA)* `--oidc-ca-file=/etc/rancher/k3s/oidc-ca.crt` (or `/etc/kubernetes/pki/oidc-ca.crt` on `kubeadm`) after copying `certs.private/ca.crt` (or your configured `private_tls.ca_cert_path`) to the control-plane node(s).
 
      How to apply by distribution:
-     - **k3s**: Copy `certs.private/ca.crt` to `/etc/rancher/k3s/oidc-ca.crt` (if using `--private-tls`), add `kube-apiserver-arg:` entries in `/etc/rancher/k3s/config.yaml`, and restart k3s:
+     - **k3s**: Copy `certs.private/ca.crt` (or your configured `private_tls.ca_cert_path`) to `/etc/rancher/k3s/oidc-ca.crt` (if using a private/existing CA), add `kube-apiserver-arg:` entries in `/etc/rancher/k3s/config.yaml`, and restart k3s:
        ```yaml
        # /etc/rancher/k3s/config.yaml
        kube-apiserver-arg:
@@ -264,26 +264,106 @@ The script supports the deployment on Kubernetes, selected via the `--k8s` flag:
 
 ## Private / Internal Domain TLS Setup
 
-When deploying on a private or air-gapped domain (such as `mininode.internal`) where Let's Encrypt cannot issue public certificates, pass `--private-tls` to `install.py` to generate a local Root CA (`certs.private/ca.crt`) and wildcard TLS certificate and automatically configure cluster-wide DNS and CA trust (see [private_tls.py](private_tls.py) for implementation details).
+When deploying on a private or air-gapped domain (such as `mininode.internal`) where public Let's Encrypt cannot validate the domain, pass `--private-tls` to `install.py` (see [private_tls.py](private_tls.py)). Add `--k8s` when targeting a production Kubernetes cluster instead of Minikube.
 
-To re-apply TLS configuration or rotate the Root CA on an existing deployment without reinstalling services:
+Four modes are supported:
+
+### Mode A: Self-generated local CA (default)
+Omit `private_tls` from `config.private.yaml`. Running `install.py <flavor> --private-tls` generates a 10-year local Root CA (`certs.private/ca.crt`, `certs.private/ca.key`) and an 825-day wildcard leaf certificate (`certs.private/tls.crt`, `certs.private/tls.key`), configures DNS (`/etc/hosts` and CoreDNS), replaces Ingress TLS Secrets, and injects CA trust into workloads.
+
+To re-apply or renew certificates without reinstalling services:
 ```bash
 python3 install.py --private-tls-only
-# or regenerate certs.private/ca.crt and roll out the new CA across workloads:
+```
+To renew only the leaf certificate (keeping the same Root CA so browsers and pods stay trusted):
+```bash
+rm -f certs.private/tls.crt certs.private/tls.key
+python3 install.py --private-tls-only
+```
+To regenerate both the Root CA and the leaf certificate and roll out the new CA to workloads:
+```bash
 python3 install.py --private-tls-only --force-renew-tls
 ```
-Add `--k8s` when targeting a production Kubernetes cluster instead of Minikube.
+
+### Mode B: Existing CA with an ACME server (automatic leaf renewal)
+Add a `private_tls` block to `config.private.yaml` to trust your existing Root CA (or PEM chain of intermediate + root CAs) and let `cert-manager` request and automatically renew leaf certificates from your ACME server:
+
+```yaml
+private_tls:
+  ca_cert_path: "/path/to/ca-chain.pem"
+  manage_dns: false  # Set to true (default) if you want /etc/hosts and CoreDNS updated
+  acme:
+    server: "https://acme.example.internal/directory"
+    email: "admin@example.internal"   # Optional; falls back to letsencrypt.email
+    #ingress_class: "nginx"           # Optional; defaults to "nginx" (or Gateway API if use_gateway_api: true)
+    #ca_bundle_path: ""               # Optional; defaults to ca_cert_path to verify the ACME server TLS cert
+    #use_system_ca: false             # Optional; trust the ACME server with system CAs instead of ca_cert_path
+    #eab_key_id: ""                   # Optional; External Account Binding (EAB) key ID
+    #eab_hmac_key: ""                 # Optional; base64url-encoded EAB HMAC key
+    #eab_key_algorithm: "HS256"       # Optional; EAB MAC algorithm
+```
+
+Then run:
+```bash
+python3 install.py <flavor> --private-tls
+```
+Or, on an existing cluster:
+```bash
+python3 install.py --private-tls-only
+```
+Pass `--force-renew-tls` with either command to force `cert-manager` to re-issue leaf certificates. Your external CA file is never modified.
+
+Notes:
+- **Always trusts `ca_cert_path` when set:** Whenever `private_tls.ca_cert_path` is set, the host OS, `kube-apiserver` OIDC, all cluster workloads (`ConfigMap/mininode-ca`), Guacamole Java `cacerts`, Kubeapps sync jobs, and Dataset Service job templates are all configured to trust that CA—even if the ACME server itself uses a different CA.
+- **CA trust combinations for ACME mode:**
+
+  | Leaf certificate CA (issued for your node) | ACME server HTTPS endpoint CA | Configuration |
+  |---|---|---|
+  | Untrusted / private CA | Same untrusted / private CA | Set `ca_cert_path` and `acme.server` (default: `caBundle` reuses `ca_cert_path`). |
+  | Untrusted / private CA | Different untrusted / private CA | Set `ca_cert_path` (for issued leaf certs) **and** `acme.ca_bundle_path` (for the ACME server). |
+  | Untrusted / private CA | Publicly trusted CA (e.g. Let's Encrypt Staging or corporate ACME gateway) | Set `ca_cert_path` (for issued leaf certs) **and** `acme.use_system_ca: true`. |
+  | Untrusted / private CA | Self-signed / unverified ACME endpoint | Set `ca_cert_path` (for issued leaf certs) **and** `acme.skip_tls_verify: true` (insecure; prefer `acme.ca_bundle_path`). |
+  | Publicly trusted CA | Publicly trusted CA | Omit `ca_cert_path`, set `acme.use_system_ca: true` and `acme.server`. |
+  | Untrusted / private CA | Managed by a pre-existing `ClusterIssuer` (e.g. DNS-01 or Vault) | Set `ca_cert_path` (for issued leaf certs) and `acme.issuer_name` (omit `acme.server`). |
+
+- **HTTP-01 reachability:** Your ACME server must be able to resolve `public_domain` to the cluster Ingress and reach HTTP port 80 during issuance and renewal.
+- **Single-cert or chain CAs:** Multi-certificate PEM files are supported on the host trust store, in `ConfigMap/mininode-ca`, and in Guacamole's Java `cacerts` keystore.
+
+### Mode C: Existing CA with pre-issued leaf certificate (no ACME)
+If you do not use ACME and already have a leaf certificate and key signed by your CA:
+
+```yaml
+private_tls:
+  ca_cert_path: "/path/to/ca-chain.pem"
+  tls_cert_path: "/path/to/fullchain.pem"
+  tls_key_path: "/path/to/privkey.pem"
+  manage_dns: false
+```
+
+Run `python3 install.py <flavor> --private-tls` (or `python3 install.py --private-tls-only`). External certificate and key files are never overwritten. When you rotate your leaf certificate, replace those files and re-run `python3 install.py --private-tls-only`.
+
+### Mode D: Existing CA key signing local wildcard certificates (no ACME)
+If you want `install.py` to generate and sign local wildcard leaf certificates (`certs.private/tls.crt`, `certs.private/tls.key`) using your existing CA key:
+
+```yaml
+private_tls:
+  ca_cert_path: "/path/to/ca.crt"
+  ca_key_path: "/path/to/ca.key"
+  manage_dns: true
+```
+
+Run `python3 install.py <flavor> --private-tls` (or `python3 install.py --private-tls-only`). Your external CA files are never modified; the OpenSSL serial file is stored in `certs.private/ca.srl`. To renew the leaf certificate later, run `python3 install.py --private-tls-only --force-renew-tls`.
 
 ### Client Browser Setup (Private CA)
 
-To access `https://<public_domain>` from your browser without TLS warnings, import `certs.private/ca.crt` as a trusted Certificate Authority:
-- **Chrome / Chromium**: Open *Settings → Privacy and security → Security → Manage certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this certificate for identifying websites**.
-- **Firefox**: Open *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this CA to identify websites**.
+To access `https://<public_domain>` from your browser without TLS warnings, import `certs.private/ca.crt` (or your configured `private_tls.ca_cert_path`) as a trusted Certificate Authority:
+- **Chrome / Chromium**: Open *Settings → Privacy and security → Security → Manage certificates → Authorities → Import*, select the CA certificate file, and enable **Trust this certificate for identifying websites**.
+- **Firefox**: Open *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*, select the CA certificate file, and enable **Trust this CA to identify websites**.
 - **Microsoft Edge**:
-  - *Windows / macOS*: Import `certs.private/ca.crt` into the OS trusted root store (Windows: double-click `ca.crt` → *Install Certificate → Local Machine / Current User → Trusted Root Certification Authorities*; macOS: import into Keychain Access as described under Safari).
-  - *Linux*: Open *Settings → Privacy, search, and services → Security → Manage certificates → Authorities → Import*, select `certs.private/ca.crt`, and enable **Trust this certificate for identifying websites**.
-- **Opera**: Open *Settings → Privacy & security → Security → Manage certificates* (or on Windows/macOS install into the OS trusted root store via the button there), select **Authorities → Import**, choose `certs.private/ca.crt`, and enable **Trust this certificate for identifying websites**.
-- **Safari (macOS)**: Double-click `certs.private/ca.crt` (or open *Keychain Access*, select the **login** or **System** keychain, and drag `certs.private/ca.crt` in), double-click the imported certificate, expand **Trust**, and set **When using this certificate** to **Always Trust**.
+  - *Windows / macOS*: Import the CA certificate file into the OS trusted root store (Windows: double-click the `.crt`/`.pem` file → *Install Certificate → Local Machine / Current User → Trusted Root Certification Authorities*; macOS: import into Keychain Access as described under Safari).
+  - *Linux*: Open *Settings → Privacy, search, and services → Security → Manage certificates → Authorities → Import*, select the CA certificate file, and enable **Trust this certificate for identifying websites**.
+- **Opera**: Open *Settings → Privacy & security → Security → Manage certificates* (or on Windows/macOS install into the OS trusted root store via the button there), select **Authorities → Import**, choose the CA certificate file, and enable **Trust this certificate for identifying websites**.
+- **Safari (macOS)**: Double-click the CA certificate file (or open *Keychain Access*, select the **login** or **System** keychain, and drag it in), double-click the imported certificate, expand **Trust**, and set **When using this certificate** to **Always Trust**.
 
 
 ## Security Notes

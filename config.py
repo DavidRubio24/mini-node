@@ -55,6 +55,12 @@ class Config:
         if 'letsencrypt' in cfg:
             self.letsencrypt = Config.LetsEncrypt(cfg['letsencrypt'])
 
+        # Optional: Private / existing CA and custom ACME server configuration
+        if cfg.get('private_tls'):
+            self.private_tls = Config.PrivateTLS(cfg['private_tls'])
+        else:
+            self.private_tls = None
+
         # Optional: Tracer service configuration
         if 'tracer' in cfg:
             self.tracer = Config.Tracer(cfg['tracer'])
@@ -147,6 +153,107 @@ class Config:
             self.email = le['email']
             # Optional: use staging environment for testing
             self.use_staging = le.get('use_staging', False)
+
+    class PrivateTLS:
+        def __init__(self, pt: dict):
+            if not isinstance(pt, dict):
+                raise ValueError("Config key 'private_tls' must be a mapping")
+
+            def _str(mapping: dict, key: str) -> str:
+                val = mapping.get(key)
+                return "" if val is None else str(val).strip()
+
+            self.ca_cert_path = _str(pt, 'ca_cert_path')
+            self.ca_key_path = _str(pt, 'ca_key_path')
+            self.tls_cert_path = _str(pt, 'tls_cert_path')
+            self.tls_key_path = _str(pt, 'tls_key_path')
+            self.manage_dns = bool(pt.get('manage_dns', True))
+
+            raw_acme = pt.get('acme')
+            if raw_acme is not None and raw_acme != {}:
+                if not isinstance(raw_acme, dict):
+                    raise ValueError("Config key 'private_tls.acme' must be a mapping")
+                self.acme = Config.PrivateTLS.ACME(raw_acme)
+            else:
+                self.acme = None
+
+            if bool(self.tls_cert_path) != bool(self.tls_key_path):
+                raise ValueError(
+                    "Both 'private_tls.tls_cert_path' and 'private_tls.tls_key_path' must be set together"
+                )
+            if self.ca_key_path and not self.ca_cert_path:
+                raise ValueError(
+                    "'private_tls.ca_key_path' requires 'private_tls.ca_cert_path'"
+                )
+
+            acme_enabled = self.acme_enabled
+            if acme_enabled and self.tls_cert_path:
+                raise ValueError(
+                    "'private_tls.tls_cert_path' cannot be combined with 'private_tls.acme'"
+                )
+            if acme_enabled and not self.ca_cert_path and not self.acme.use_system_ca:
+                raise ValueError(
+                    "'private_tls.acme' requires 'private_tls.ca_cert_path' "
+                    "(or set 'private_tls.acme.use_system_ca: true')"
+                )
+            if (
+                self.ca_cert_path
+                and not acme_enabled
+                and not self.tls_cert_path
+                and not self.ca_key_path
+            ):
+                raise ValueError(
+                    "'private_tls.ca_cert_path' requires one of: 'private_tls.acme', "
+                    "'private_tls.tls_cert_path' + 'private_tls.tls_key_path', or 'private_tls.ca_key_path'"
+                )
+
+        @property
+        def acme_enabled(self) -> bool:
+            return bool(self.acme and self.acme.enabled)
+
+        class ACME:
+            def __init__(self, acme: dict):
+                def _str(key: str) -> str:
+                    val = acme.get(key)
+                    return "" if val is None else str(val).strip()
+
+                self.server = _str('server')
+                self.email = _str('email')
+                self.issuer_name = _str('issuer_name')
+                self.ingress_class = _str('ingress_class')
+                self.ca_bundle_path = _str('ca_bundle_path')
+                self.use_system_ca = bool(acme.get('use_system_ca', False))
+                self.skip_tls_verify = bool(acme.get('skip_tls_verify', False))
+                self.eab_key_id = _str('eab_key_id')
+                self.eab_hmac_key = _str('eab_hmac_key')
+                self.eab_key_algorithm = _str('eab_key_algorithm')
+
+                if self.skip_tls_verify and (self.ca_bundle_path or self.use_system_ca):
+                    raise ValueError(
+                        "'private_tls.acme.skip_tls_verify' cannot be combined with "
+                        "'ca_bundle_path' or 'use_system_ca'"
+                    )
+                if self.ca_bundle_path and self.use_system_ca:
+                    raise ValueError(
+                        "'private_tls.acme.ca_bundle_path' cannot be combined with 'use_system_ca'"
+                    )
+                if bool(self.eab_key_id) != bool(self.eab_hmac_key):
+                    raise ValueError(
+                        "Both 'private_tls.acme.eab_key_id' and 'private_tls.acme.eab_hmac_key' "
+                        "must be set together"
+                    )
+                if self.eab_key_algorithm and not self.eab_key_id:
+                    raise ValueError(
+                        "'private_tls.acme.eab_key_algorithm' requires 'eab_key_id' and 'eab_hmac_key'"
+                    )
+
+            @property
+            def enabled(self) -> bool:
+                return bool(self.server or self.issuer_name)
+
+            @property
+            def effective_issuer_name(self) -> str:
+                return self.issuer_name or ("mininode-acme" if self.server else "")
 
     class Tracer:
         def __init__(self, tr: dict):

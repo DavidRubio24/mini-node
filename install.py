@@ -1458,10 +1458,14 @@ def install_keycloak(auth_client_secrets: Auth_client_secrets):
     # Check if we should use Gateway API or traditional Ingress
     use_gateway_api = getattr(CONFIG, 'use_gateway_api', True)
 
-    use_tls = (hasattr(CONFIG, 'letsencrypt') and
-               hasattr(CONFIG.letsencrypt, 'email') and
-               CONFIG.letsencrypt.email and
-               getattr(CONFIG, 'cert_manager_available', False))
+    use_tls = (
+        getattr(CONFIG, 'private_tls_enabled', False)
+        or (
+            hasattr(CONFIG, 'letsencrypt')
+            and hasattr(CONFIG.letsencrypt, 'email')
+            and CONFIG.letsencrypt.email
+        )
+    ) and getattr(CONFIG, 'cert_manager_available', False)
 
     if use_gateway_api:
         # NEW: Gateway API with HTTPRoute - apply from YAML file
@@ -3620,7 +3624,7 @@ def install_kubeapps(CONFIG, client_kubernetes_secret: str):
     finally:
         os.chdir(prev_dir)
 
-def install_cert_manager(CONFIG):
+def install_cert_manager(CONFIG, private_tls_enabled: bool = False):
     '''Install cert-manager for automatic TLS certificate management'''
     print("Installing cert-manager...")
 
@@ -3673,7 +3677,7 @@ def install_cert_manager(CONFIG):
 
     if cert_manager_success:
         cmd(f"{KUBECTL} get pods -n cert-manager", exit_on_error=False)
-        create_letsencrypt_issuer(CONFIG)
+        create_letsencrypt_issuer(CONFIG, private_tls_enabled=private_tls_enabled)
         print(" cert-manager installation completed successfully")
         return True
 
@@ -3689,8 +3693,28 @@ def install_cert_manager(CONFIG):
     exit(1)
 
 
-def create_letsencrypt_issuer(CONFIG):
-    '''Create Let's Encrypt ClusterIssuer for automatic certificate generation'''
+def create_letsencrypt_issuer(CONFIG, private_tls_enabled: bool = False):
+    '''Create Let's Encrypt ClusterIssuer (or configured custom ACME ClusterIssuer in private TLS mode)'''
+    if private_tls_enabled:
+        pt_cfg = getattr(CONFIG, 'private_tls', None)
+        if pt_cfg is not None and pt_cfg.acme_enabled:
+            private_tls.configure_kubectl_prefix(USE_MINIKUBE)
+            ca_cert_path = (
+                private_tls.validate_existing_ca_file(private_tls.resolve_config_path(pt_cfg.ca_cert_path))
+                if pt_cfg.ca_cert_path
+                else None
+            )
+            default_email = getattr(getattr(CONFIG, 'letsencrypt', None), 'email', '')
+            private_tls.configure_acme_cluster_issuer(
+                pt_cfg.acme,
+                ca_cert_path,
+                default_email=default_email,
+                use_gateway_api=bool(getattr(CONFIG, 'use_gateway_api', False)),
+            )
+            return
+        print("Note: Skipping Let's Encrypt ClusterIssuer creation (--private-tls manages TLS directly)")
+        return
+
     if not hasattr(CONFIG, 'letsencrypt') or not hasattr(CONFIG.letsencrypt, 'email'):
         print("Warning: No Let's Encrypt email configured, skipping ClusterIssuer creation")
         return
@@ -5901,8 +5925,9 @@ def install(flavor: str, private_tls_enabled: bool = False):
         exit(1)
 
 
-    # Add flavor to CONFIG for use in installation functions
+    # Add flavor and TLS mode to CONFIG for use in installation functions
     CONFIG.flavor = flavor
+    CONFIG.private_tls_enabled = private_tls_enabled
 
     global guacamole_user_creator_password
     guacamole_user_creator_password = get_guacamole_user_creator_password()
@@ -5944,7 +5969,7 @@ def install(flavor: str, private_tls_enabled: bool = False):
     tls_restored = restore_tls_secret()
 
     # Always install cert-manager so its CRDs exist (required for Certificate resources)
-    cert_manager_available = install_cert_manager(CONFIG)
+    cert_manager_available = install_cert_manager(CONFIG, private_tls_enabled=private_tls_enabled)
     CONFIG.cert_manager_available = cert_manager_available
     if not cert_manager_available:
         print("Note: Services will be configured for HTTP-only access")
@@ -5963,11 +5988,11 @@ def install(flavor: str, private_tls_enabled: bool = False):
             # Fallback to programmatic creation if YAML method fails
             if not gateway_installed:
                 print("Falling back to programmatic Gateway creation...")
-                use_tls = hasattr(CONFIG, 'letsencrypt') and CONFIG.letsencrypt.email
+                use_tls = private_tls_enabled or (hasattr(CONFIG, 'letsencrypt') and CONFIG.letsencrypt.email)
                 create_main_gateway(domain=CONFIG.public_domain, use_tls=use_tls)
 
             # Save TLS secret for future reinstalls (only if backup doesn't exist yet)
-            if not tls_restored and (not os.path.exists(_TLS_BACKUP_FILE) or not os.path.exists(_TLS_CERT_BACKUP_FILE)):
+            if not private_tls_enabled and not tls_restored and (not os.path.exists(_TLS_BACKUP_FILE) or not os.path.exists(_TLS_CERT_BACKUP_FILE)):
                 save_tls_secret()
         else:
             print("Warning: Gateway API requested but cert-manager not available")
@@ -6080,7 +6105,7 @@ def install(flavor: str, private_tls_enabled: bool = False):
             print("   3. Update the dataset-service deployment with the correct kid")
 
     # Save TLS secret for future reinstalls (only if backup doesn't exist yet)
-    if getattr(CONFIG, 'cert_manager_available', False):
+    if not private_tls_enabled and getattr(CONFIG, 'cert_manager_available', False):
         if not os.path.exists(_TLS_BACKUP_FILE) or not os.path.exists(_TLS_CERT_BACKUP_FILE):
             save_tls_secret()
 
@@ -6136,7 +6161,7 @@ def print_k8s_post_install_instructions(config, flavor: str, private_tls_enabled
     print("     --oidc-username-prefix=oidc:")
     print("     --oidc-groups-claim=groups")
     print("     --oidc-groups-prefix=oidc:")
-    if private_tls_enabled:
+    if private_tls_enabled and ca_cert_path is not None:
         print(f"     --oidc-ca-file=/etc/rancher/k3s/oidc-ca.crt  (or /etc/kubernetes/pki/oidc-ca.crt on kubeadm)")
         print(f"   Copy the private CA from {ca_path} to each control-plane node first.")
     print("   How to apply depending on your cluster:")
@@ -6163,7 +6188,7 @@ def print_k8s_post_install_instructions(config, flavor: str, private_tls_enabled
         print(f"     sudo bindfs {datasets_src} /mnt/datasets -o nouser,ro,resolve-symlinks,perms=o+rD")
         print("   Persist these three mounts in /etc/fstab if you want them to survive node reboots.\n")
 
-    if private_tls_enabled:
+    if private_tls_enabled and ca_cert_path is not None:
         print("C. Browser Root CA trust:")
         print(f"   Import {ca_path} into your browser's Authorities store (see README.md for steps per browser).\n")
 
@@ -6178,11 +6203,11 @@ if __name__ == '__main__':
     parser.add_argument("--purge-data", action="store_true",
                         help="With --uninstall, also remove mini-node data under host_path")
     parser.add_argument("--private-tls", action="store_true",
-                        help="Generate a local Root CA and wildcard TLS certificate and configure cluster CA trust (for private/internal domains)")
+                        help="Configure private/existing CA trust and TLS certificates (local CA, existing CA, or custom ACME server)")
     parser.add_argument("--private-tls-only", action="store_true",
                         help="Run only private TLS host preparation and cluster CA trust setup without deploying services")
     parser.add_argument("--force-renew-tls", action="store_true",
-                        help="With --private-tls or --private-tls-only, regenerate the local Root CA and wildcard certificate")
+                        help="With --private-tls or --private-tls-only, regenerate local CA/leaf certs or trigger ACME certificate re-issuance (never overwrites external CA/leaf files)")
     args = parser.parse_args()
 
     if args.force_renew_tls and not (args.private_tls or args.private_tls_only):
@@ -6206,6 +6231,9 @@ if __name__ == '__main__':
 
     private_tls_domain = (getattr(CONFIG, "public_domain", "") or "").strip()
     private_tls_apiserver_ip = (getattr(CONFIG, "kubeapiserver_ip", "") or "").strip()
+    private_tls_cfg = getattr(CONFIG, "private_tls", None)
+    default_acme_email = getattr(getattr(CONFIG, "letsencrypt", None), "email", "")
+    use_gateway_api = bool(getattr(CONFIG, "use_gateway_api", False))
 
     if args.private_tls_only:
         private_tls.prepare_private_tls(
@@ -6213,15 +6241,26 @@ if __name__ == '__main__':
             private_tls_apiserver_ip,
             is_minikube=USE_MINIKUBE,
             force_renew=args.force_renew_tls,
+            tls_config=private_tls_cfg,
         )
         ca_cert_path = private_tls.configure_cluster_private_tls(
             private_tls_domain,
             private_tls_apiserver_ip,
             is_minikube=USE_MINIKUBE,
+            tls_config=private_tls_cfg,
+            default_email=default_acme_email,
+            use_gateway_api=use_gateway_api,
+            force_renew_acme=args.force_renew_tls,
         )
         if _reconcile_dataset_service_kid_and_tls(CONFIG, ca_cert_path):
             print("Reconciled dataset-service JWKS kid, CA trust, and job templates")
         exit(0)
+
+    if private_tls_cfg is not None and not args.private_tls:
+        print(
+            "Note: 'private_tls' is configured in config.private.yaml. "
+            "Pass --private-tls (or --private-tls-only) to apply it."
+        )
 
     flavor = str(args.FLAVOR).lower()
     while flavor not in FLAVORS:
@@ -6241,6 +6280,7 @@ if __name__ == '__main__':
             private_tls_apiserver_ip,
             is_minikube=USE_MINIKUBE,
             force_renew=args.force_renew_tls,
+            tls_config=private_tls_cfg,
         )
 
     install(flavor, private_tls_enabled=args.private_tls)
@@ -6251,6 +6291,10 @@ if __name__ == '__main__':
             private_tls_domain,
             private_tls_apiserver_ip,
             is_minikube=USE_MINIKUBE,
+            tls_config=private_tls_cfg,
+            default_email=default_acme_email,
+            use_gateway_api=use_gateway_api,
+            force_renew_acme=args.force_renew_tls,
         )
         if _reconcile_dataset_service_kid_and_tls(CONFIG, ca_cert_path):
             print("Reconciled dataset-service JWKS kid, CA trust, and job templates")
